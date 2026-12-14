@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn 换一把_dh_钥即失败() {
-        let (issuer, trust) = setup();
+        let (issuer, _trust) = setup();
         let keys = NodeKeys::generate();
         let other = NodeKeys::generate();
         let membership = member(&issuer, &keys);
