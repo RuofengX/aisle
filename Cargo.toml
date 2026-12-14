@@ -1,0 +1,36 @@
+[package]
+name = "aisle"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+description = "去中心化组网代理"
+
+[lib]
+name = "aisle"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aisle"
+path = "src/bin/aisle.rs"
+
+[[bin]]
+name = "aisled"
+path = "src/bin/aisled.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "signal"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc", "use-std"] }
+snow = "0.9"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "rand_core", "zeroize"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = { version = "1.9", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+base32 = "0.5"
+hex = "0.4"
