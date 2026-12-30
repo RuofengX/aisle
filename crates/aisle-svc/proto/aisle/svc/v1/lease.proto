@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package aisle.svc.v1;
+
+// 实例租约：服务实例向目录登记的存在声明。
+// 签名覆盖 canonical_signing_bytes(lease)，由实例自己的 Ed25519 私钥产生。
+message PresenceLease {
+  string service_name = 1;
+  string instance_id = 2;
+  // 32 字节 Ed25519 公钥（与 iroh EndpointId 编码一致）。
+  bytes endpoint_id = 3;
+  string version = 4;
+  map<string, string> labels = 5;
+  uint32 capacity = 6;
+  // 单调递增序号，续租时 +1。
+  uint64 seq = 7;
+  // 每次续租随机生成，避免 gossip 90 秒内容去重吞掉心跳。
+  uint64 nonce = 8;
+  // 读取方本地判断过期时刻（Unix 毫秒）。
+  uint64 expires_at_unix_ms = 9;
+  // 实例完成初始化且 tonic-health 报 SERVING 后才置 true，才可进入可路由表。
+  bool serving = 10;
+}
+
+message SignedPresenceLease {
+  PresenceLease lease = 1;
+  // 签名者 Ed25519 公钥；必须等于 lease.endpoint_id。
+  bytes signer_endpoint_id = 2;
+  // 对 canonical_signing_bytes(lease) 的 64 字节 Ed25519 签名。
+  bytes signature = 3;
+}

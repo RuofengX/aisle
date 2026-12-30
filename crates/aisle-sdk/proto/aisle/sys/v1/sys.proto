@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package aisle.sys.v1;
+
+// 基础节点能力（对应 aisled 暴露的 SysService）：所有方法都要求相应 Biscuit 能力
+// 与目标本机策略批准，属于受限能力而非默认裸权限。
+service SysService {
+  rpc PeerInfo(PeerInfoRequest) returns (PeerInfoResponse);
+  rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
+  rpc ListDir(ListDirRequest) returns (ListDirResponse);
+  rpc Exec(ExecRequest) returns (ExecResponse);
+}
+
+message Label {
+  string key = 1;
+  string value = 2;
+}
+
+message PeerInfoRequest {
+  // 目标节点 EndpointId；留空表示查询本机。
+  string node = 1;
+}
+
+message PeerInfoResponse {
+  string node = 1;
+  bool online = 2;
+  string arch = 3;
+  repeated Label labels = 4;
+  uint64 rtt_micros = 5;
+}
+
+message ReadFileRequest {
+  string path = 1;
+  uint64 max_bytes = 2;
+}
+
+message ReadFileResponse {
+  bytes content = 1;
+  bool truncated = 2;
+}
+
+message ListDirRequest {
+  string path = 1;
+}
+
+message DirEntry {
+  string name = 1;
+  bool is_dir = 2;
+  uint64 size = 3;
+}
+
+message ListDirResponse {
+  repeated DirEntry entries = 1;
+}
+
+message ExecRequest {
+  string program = 1;
+  repeated string args = 2;
+  uint64 timeout_ms = 3;
+}
+
+message ExecResponse {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  bool timed_out = 4;
+}

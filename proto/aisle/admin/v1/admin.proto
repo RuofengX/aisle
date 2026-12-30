@@ -1,0 +1,355 @@
+syntax = "proto3";
+
+package aisle.admin.v1;
+
+// 本机管理控制面（仅绑定本机 UDS / 命名管道，绝不监听管理 TCP 端口）。
+//
+// 所有方法均要求本机授权用户身份；根治理操作（签发成员令牌、授权裸 shell）
+// 还需要提供根钥解锁授权证明，详见 docs/prd/sdk.md §3 与 docs/prd/authz.md §8。
+service AdminService {
+  // 本机节点基础状态：EndpointId、网络名、成员数、运行中的服务数。
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+
+  // 查看成员列表（包含 group 与 TTL，不回传令牌原始字节）。
+  rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
+
+  // 用根钥签发的成员令牌登记新成员（根治理操作）。
+  rpc RegisterMember(RegisterMemberRequest) returns (RegisterMemberResponse);
+
+  // 将指定吊销标识加入本地只增吊销集（根治理操作）。
+  rpc Revoke(RevokeRequest) returns (RevokeResponse);
+
+  // 签发/查看/吊销应用实例的 Biscuit 能力令牌（根治理操作，要求授权证明）。
+  rpc GrantCapability(GrantCapabilityRequest) returns (GrantCapabilityResponse);
+  rpc RevokeCapability(RevokeCapabilityRequest) returns (RevokeCapabilityResponse);
+
+  // 提交开发者 Minisign 签名的发布描述
+  rpc SubmitRelease(SubmitReleaseRequest) returns (SubmitReleaseResponse);
+  // 批准/拒绝应用的权限申请（TUI 权限审批面板使用）
+  rpc DecideCapabilities(DecideCapabilitiesRequest) returns (DecideCapabilitiesResponse);
+
+  // 实时订阅构建/部署状态与日志（server-streaming，供 TUI 使用）。
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+
+  // 以下补齐 CLI 运维面统一入口（线格式同属标准 AdminService）。
+  rpc Ping(PingRequest) returns (PingReply);
+  rpc ListCapabilities(ListCapabilitiesRequest) returns (ListCapabilitiesResponse);
+  rpc PublishApp(AppPublishRequest) returns (AppPublishReply);
+  rpc GetAppsStatus(AppsStatusRequest) returns (AppsStatusResponse);
+  rpc RollbackApp(AppRollbackRequest) returns (AppRollbackReply);
+  rpc DownApp(AppDownRequest) returns (AppDownReply);
+  rpc NodeLabelGet(NodeLabelGetRequest) returns (NodeLabelReply);
+  rpc NodeLabelSet(NodeLabelSetRequest) returns (NodeLabelReply);
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  string endpoint_id_hex = 1;
+  string network_name = 2;
+  // 本机 OpenFaaS HTTP 发布入口地址（回环 ip:port），未启动时为空。
+  string http_ingress_addr = 8;
+  uint32 member_count = 3;
+  uint32 running_instances = 4;
+  string node_version = 5;
+  repeated string relay_urls = 6;
+  repeated string node_labels = 7;
+  // 本节点虚拟 IPv6（L3 虚拟网络地址）；旧 daemon 留空。
+  string virtual_ipv6 = 9;
+  // 网络前缀：高 64 位 prefix 的 16 字符小写 hex；旧 daemon 留空。
+  string virtual_prefix_hex = 10;
+}
+
+message ListMembersRequest {}
+
+message ListMembersResponse {
+  repeated MemberInfo members = 1;
+}
+
+message MemberInfo {
+  string endpoint_id_hex = 1;
+  string display_name = 2;
+  repeated string groups = 3;
+  // 成员令牌过期时间（Unix 秒），0 表示未解析到过期时间。
+  int64 expires_at_unix = 4;
+  bool revoked = 5;
+}
+
+message RegisterMemberRequest {
+  string member_token_base64 = 1;
+  // 解锁根钥后签发的短时治理授权（标准 Biscuit URL-safe Base64）。
+  string governance_proof_base64 = 2;
+}
+
+message RegisterMemberResponse {
+  string endpoint_id_hex = 1;
+}
+
+message RevokeRequest {
+  // 要吊销的块吊销标识原始字节（官方 revocation_identifiers() 返回值）。
+  bytes revocation_identifier = 1;
+  // 目标节点 EndpointId（小写十六进制），便于审计。
+  string endpoint_id_hex = 2;
+  string governance_proof_base64 = 3;
+}
+
+message RevokeResponse {}
+
+message CapabilityRequest {
+  string app_id = 1;
+  string instance_id = 2;
+  string endpoint_id_hex = 3;
+  // 申请的权限列表，按资源命名空间与操作声明。
+  repeated CapabilityRequested requested = 4;
+  // 有效期（秒），应保持短时（10~15 分钟）并自动续期。
+  uint64 ttl_seconds = 5;
+}
+
+message CapabilityRequested {
+  string kind = 1; // 如 "db_namespace" / "kv_prefix" / "method" / "path_prefix" / "shell"
+  string resource = 2;
+  repeated string operations = 3;
+}
+
+message GrantCapabilityRequest {
+  CapabilityRequest capability = 1;
+  string governance_proof_base64 = 2;
+}
+
+message GrantCapabilityResponse {
+  // 签发后的能力令牌（标准 Biscuit URL-safe Base64）。
+  string capability_token_base64 = 1;
+  int64 expires_at_unix = 2;
+}
+
+message RevokeCapabilityRequest {
+  bytes revocation_identifier = 1;
+  string governance_proof_base64 = 2;
+}
+
+message RevokeCapabilityResponse {}
+
+message SubmitReleaseRequest {
+  // 规范化发布描述 JSON 原始字节（字段固定，见 docs/prd/publish.md §3）。
+  bytes release_descriptor_json = 1;
+  // 标准 Minisign `.minisig` 文本。
+  string minisig = 2;
+  // 解析后的 compose.yaml 期望配置 JSON（含 x-aisle 声明）。
+  bytes compose_desired_state_json = 3;
+  string app_id = 4;
+  string version = 5;
+  uint64 revision_seq = 6;
+  string commit_oid = 7;
+  string source_blob_hash_hex = 8;
+  string vendor_blob_hash_hex = 9;
+  string build_digest_hex = 10;
+  string source_bundle_path = 11;
+  string bundle_ticket = 12;
+}
+
+message SubmitReleaseResponse {
+  // 服务端为本次发布分配的不可变 Revision 名称。
+  string revision_name = 1;
+  bool accepted = 2;
+  // 拒绝时给出人类可读原因（签名不符/未信任/哈希不符/版本回退等）。
+  string rejection_reason = 3;
+}
+
+message DecideCapabilitiesRequest {
+  string app_id = 1;
+  bool approve = 2;
+  // 批准的有效期（秒），裸 shell 等高危能力上限 15 分钟。
+  uint64 ttl_seconds = 3;
+  // 指定具体审批请求（空表示按 app_id 批量处理当前待审批项）。
+  string request_id = 4;
+  string instance_id = 5;
+}
+
+message DecideCapabilitiesResponse {}
+
+message WatchRequest {
+  string app_id = 1;
+  bool include_logs = 2;
+  bool include_build_logs = 3;
+  bool include_capability_requests = 4;
+}
+
+message WatchEvent {
+  oneof event {
+    RevisionStatus revision_status = 1;
+    LogLine log = 2;
+    CapabilityApproval capability_approval = 3;
+    TrafficUpdate traffic = 4;
+  }
+  int64 timestamp_unix_ms = 5;
+}
+
+message RevisionStatus {
+  string app_id = 1;
+  string service = 2;
+  string revision_name = 3;
+  string endpoint_id_hex = 4;
+  RevisionPhase phase = 5;
+  // 拉取/构建进度百分比（0~100）。
+  uint32 progress_percent = 6;
+  string source_hash_hex = 7;
+  uint32 desired_replicas = 8;
+  uint32 ready_replicas = 9;
+  bool healthy = 10;
+  uint32 restart_count = 11;
+  uint64 cpu_millis = 12;
+  uint64 memory_bytes = 13;
+  // Ready 阶段失败时的人类可读原因。
+  string failure_reason = 14;
+}
+
+enum RevisionPhase {
+  REVISION_PHASE_UNSPECIFIED = 0;
+  REVISION_PHASE_BUILDING = 1;
+  REVISION_PHASE_PENDING = 2;
+  REVISION_PHASE_READY = 3;
+  REVISION_PHASE_FAILED = 4;
+}
+
+message LogLine {
+  string app_id = 1;
+  string service = 2;
+  string revision_name = 3;
+  string endpoint_id_hex = 4;
+  bool build_log = 5;
+  string line = 6;
+}
+
+message CapabilityApproval {
+  string app_id = 1;
+  string developer_key_hex = 2;
+  repeated CapabilityRequested requested = 3;
+  string reason = 4;
+  string instance_id = 5;
+  string request_id = 6;
+}
+
+message TrafficUpdate {
+  string app_id = 1;
+  repeated TrafficSplit splits = 2;
+}
+
+message TrafficSplit {
+  string revision_name = 1;
+  uint32 percent = 2;
+}
+
+message PingRequest {
+  string target = 1;
+  uint32 count = 2;
+  uint32 timeout_ms = 3;
+}
+
+message PingReply {
+  string endpoint_id = 1;
+  repeated double rtt_ms = 2;
+  repeated string errors = 3;
+}
+
+message ListCapabilitiesRequest {
+  string instance_id = 1;
+}
+
+message ListCapabilitiesResponse {
+  repeated CapabilityTokenSummary tokens = 1;
+}
+
+message CapabilityTokenSummary {
+  string revocation_id_hex = 1;
+  string instance_id = 2;
+  repeated string rights = 3;
+  int64 expires_at_unix_ms = 4;
+  bool revoked = 5;
+  bool sealed = 6;
+}
+
+message AppPublishRequest {
+  string compose_path = 1;
+  string app_filter = 2;
+  bool no_wait = 3;
+  bytes expected_descriptor = 4;
+  string minisig_signature = 5;
+  bytes compose_json = 6;
+  // 本机/同机文件传递：已生成并通过 git bundle verify 的源码 bundle 路径（服务端核对 BLAKE3）。
+  string source_bundle_path = 7;
+  // 跨节点源码分发：官方 iroh-blobs BlobTicket 字符串（可选，远端拉取场景使用）。
+  string bundle_ticket = 8;
+}
+
+message AppPublishReply {
+  string app_id = 1;
+  string version = 2;
+  string commit_oid = 3;
+  repeated string revision_names = 4;
+  bool wait_required = 5;
+}
+
+message AppsStatusRequest {
+  string app = 1;
+}
+
+message AppsStatusResponse {
+  repeated AppStatusEntry apps = 1;
+}
+
+message AppStatusEntry {
+  string app_id = 1;
+  string version = 2;
+  repeated AppRevisionStatus revisions = 3;
+  map<string, uint32> traffic_percent = 4;
+}
+
+message AppRevisionStatus {
+  string revision_name = 1;
+  string service = 2;
+  string node_endpoint_id = 3;
+  string status = 4;
+  string source_blob_hash = 5;
+  uint32 build_progress_percent = 6;
+  uint32 replicas_assigned = 7;
+  string health = 8;
+  uint32 restarts = 9;
+  uint64 cpu_millis = 10;
+  uint64 memory_bytes = 11;
+  string failure_reason = 12;
+}
+
+message AppRollbackRequest {
+  string app = 1;
+  string revision_name = 2;
+}
+
+message AppRollbackReply {
+  string app = 1;
+  string active_revision = 2;
+  map<string, uint32> traffic_percent = 3;
+}
+
+message AppDownRequest {
+  string compose_path = 1;
+  string app = 2;
+  bool purge_data = 3;
+}
+
+message AppDownReply {
+  repeated string stopped_apps = 1;
+  uint32 stopped_instances = 2;
+}
+
+message NodeLabelGetRequest {
+  string key = 1;
+}
+
+message NodeLabelSetRequest {
+  map<string, string> labels = 1;
+  repeated string remove_keys = 2;
+}
+
+message NodeLabelReply {
+  map<string, string> labels = 1;
+}

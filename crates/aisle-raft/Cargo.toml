@@ -1,0 +1,40 @@
+[package]
+name = "aisle-raft"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+
+[dependencies]
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
+hiqlite-wal = "=0.17.0"
+hiqlite = { version = "=0.17.0", default-features = false, features = ["external-state-machine"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros", "fs"] }
+serde = { version = "1", features = ["derive"] }
+bincode-next = { version = "3.1.1", features = ["derive", "serde"] }
+jumphash = "0.1"
+uuid = { version = "1", features = ["v7"] }
+sha2 = "0.10"
+futures-util = "0.3"
+flume = "0.12"
+thiserror = "2"
+tracing = "0.1"
+bytes = "1"
+tonic = { version = "0.14.11", default-features = false, features = ["transport", "codegen", "server", "router"] }
+tonic-prost = "0.14.11"
+aisle-proto = { path = "../aisle-proto" }
+prost = "0.14.6"
+tokio-stream = { version = "0.1", features = ["net"] }
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+aisle-net = { path = "../aisle-net" }
+iroh = "=1.7.0"
+
+[build-dependencies]
+tonic-prost-build = "0.14.11"
+protoc-bin-vendored = "3.3.0"
+
+[dev-dependencies]
+aisle-sdk = { path = "../aisle-sdk" }
+tempfile = "3"
+
+[lints]

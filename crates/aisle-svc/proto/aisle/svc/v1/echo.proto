@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package aisle.svc.v1;
+
+// 用于本 crate 集成测试/一致性验证的最小真实 tonic 服务。
+service Echo {
+  rpc Echo(EchoRequest) returns (EchoReply);
+  rpc ServerStream(EchoRequest) returns (stream EchoReply);
+}
+
+message EchoRequest {
+  string message = 1;
+  bool fail_unavailable = 2;
+  uint32 fail_times = 3;
+  bool fail_resource_exhausted = 4;
+  bool fail_permission = 5;
+  bool fail_invalid_argument = 6;
+}
+
+message EchoReply {
+  string message = 1;
+  string instance_id = 2;
+  uint32 attempt = 3;
+}

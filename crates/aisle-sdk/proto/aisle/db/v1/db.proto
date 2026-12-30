@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package aisle.db.v1;
+
+// 一致性数据库的线格式契约（与 docs/prd/db.md 的 DbService 对齐）。
+// 等仓库根 `proto/` 由 aisle-proto 统一生成后，本文件可替换为对该生成代码的薄适配。
+service DbService {
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+  rpc Query(QueryRequest) returns (QueryResponse);
+  rpc Begin(BeginRequest) returns (BeginResponse);
+  rpc Commit(CommitRequest) returns (CommitResponse);
+  rpc Rollback(RollbackRequest) returns (RollbackResponse);
+}
+
+enum QueryConsistency {
+  QUERY_CONSISTENCY_UNSPECIFIED = 0;
+  LINEARIZABLE = 1;
+  LOCAL_SNAPSHOT = 2;
+}
+
+// 强类型 SQL 参数值，对应 protobuf Value oneof：Null / Int / Real / Text / Blob。
+message NullValue {}
+
+message DbValue {
+  oneof value {
+    NullValue null_value = 1;
+    int64 int_value = 2;
+    double real_value = 3;
+    string text_value = 4;
+    bytes blob_value = 5;
+  }
+}
+
+message ExecuteRequest {
+  string database = 1;
+  string sql = 2;
+  repeated DbValue params = 3;
+  // 客户端幂等请求 ID（UUIDv7），用于网络重试去重。
+  string request_id = 4;
+  // 非空表示在事务内执行。
+  string tx_id = 5;
+}
+
+message ExecuteResponse {
+  uint64 rows_affected = 1;
+  string tx_id = 2;
+}
+
+message QueryRequest {
+  string database = 1;
+  string sql = 2;
+  repeated DbValue params = 3;
+  // 默认 LINEARIZABLE（Linearizable 是枚举值 1）。
+  QueryConsistency consistency = 4;
+  string tx_id = 5;
+}
+
+message QueryRow {
+  repeated DbValue values = 1;
+}
+
+message QueryResponse {
+  repeated string columns = 1;
+  repeated QueryRow rows = 2;
+}
+
+message BeginRequest {
+  string database = 1;
+  // 显式线性一致读策略同样适用于事务内读。
+  QueryConsistency consistency = 2;
+}
+
+message BeginResponse {
+  string tx_id = 1;
+}
+
+message CommitRequest {
+  string database = 1;
+  string tx_id = 2;
+}
+
+message CommitResponse {}
+
+message RollbackRequest {
+  string database = 1;
+  string tx_id = 2;
+}
+
+message RollbackResponse {}

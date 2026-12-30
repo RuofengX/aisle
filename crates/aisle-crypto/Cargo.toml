@@ -1,0 +1,19 @@
+[package]
+name = "aisle-crypto"
+description = "aisle S1：BLAKE3 哈希、Ed25519 编码转换、EndpointId 互转与内存清零辅助"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+iroh-base.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+hex.workspace = true

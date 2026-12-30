@@ -1,0 +1,41 @@
+[package]
+name = "aisle-services"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aisle-sdk = { path = "../aisle-sdk" }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+async-trait = "0.1.92"
+jumphash = "0.1.10"
+redis = { version = "1.8.6", default-features = false, features = ["aio", "tokio-comp"] }
+
+[[bin]]
+name = "aisle-service-directory"
+path = "src/bin/directory.rs"
+
+[[bin]]
+name = "aisle-service-metadata"
+path = "src/bin/metadata.rs"
+
+[[bin]]
+name = "aisle-service-index"
+path = "src/bin/index.rs"
+
+[dev-dependencies]
+aisle-raft = { path = "../aisle-raft" }
+tonic = { version = "0.14.11", features = ["transport"] }
+tokio-stream = "0.1"
+redis = { version = "1.8.6", default-features = false, features = ["aio", "tokio-comp"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time"] }
+minisign = "0.11.0"
+aisle-net = { path = "../aisle-net" }
+aisle-cache = { path = "../aisle-cache" }
+aisle-publish = { path = "../aisle-publish" }
+iroh = "=1.7.0"
+iroh-blobs = "=0.105.0"
+tempfile = "3"
+
+[lints]

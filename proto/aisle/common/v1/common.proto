@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package aisle.common.v1;
+
+// 跨服务共享的契约类型。只表达领域概念，不定义新线协议：所有字段都由标准
+// protobuf 编码承载，令牌保持标准 Biscuit URL-safe Base64，节点身份保持
+// 标准 Ed25519 公钥 32 字节。
+
+// 申请/已授予的单项能力（对应 docs/prd/authz.md §5 的四类受控能力）。
+// `kind` 为约定取值：db_namespace / kv_prefix / method / path_prefix / shell。
+message CapabilityRequested {
+  string kind = 1;
+  string resource = 2;
+  repeated string operations = 3;
+}
+
+// 节点身份引用。`endpoint_id_hex` 是小写 64 位十六进制，由 iroh TLS 认证得到，
+// 不能由客户端自报。
+message EndpointRef {
+  string endpoint_id_hex = 1;
+}
+
+// 带过期时间的令牌载荷（标准 Biscuit URL-safe Base64）。
+message TokenEnvelope {
+  string biscuit_base64 = 1;
+  int64 expires_at_unix_seconds = 2;
+}
+
+// 节点标签键值对，供放置策略筛选。
+message Label {
+  string key = 1;
+  string value = 2;
+}

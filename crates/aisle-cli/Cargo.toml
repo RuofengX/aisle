@@ -1,0 +1,57 @@
+[package]
+name = "aisle-cli"
+version = "0.1.0"
+edition = "2021"
+description = "aisle CLI / ratatui TUI / 单机三节点开发环境"
+
+[[bin]]
+name = "aisle"
+path = "src/main.rs"
+
+# 测试 fixture：模拟 aisled 的启动参数与 UDS 管理监听，验证 dev up 的真实子进程与健康探测
+[[bin]]
+name = "aisle-dev-fixture"
+path = "tests/fixtures/dev_fixture.rs"
+test = false
+
+[lib]
+name = "aisle_cli"
+path = "src/lib.rs"
+
+[dependencies]
+aisle-authz = { path = "../aisle-authz" }
+aisle-crypto = { path = "../aisle-crypto" }
+aisle-proto = { path = "../aisle-proto" }
+age = "0.13"
+async-trait = "0.1"
+base64 = "0.22"
+biscuit-auth = "7.1"
+blake3 = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+crossterm = "0.29"
+ed25519-dalek = "3.0"
+futures = "0.3"
+getrandom = "0.3"
+hex = "0.4"
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+minisign = { version = "0.11", default-features = false }
+prost = "0.14"
+ratatui = { version = "0.30", features = ["crossterm_0_29"] }
+rpassword = "7.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+thiserror = "1.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "time", "sync", "fs"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14.11", features = ["transport"] }
+tonic-prost = "0.14.11"
+tower = "0.5"
+zeroize = "1.9"
+
+[dev-dependencies]
+unicode-width = "0.2"
+tempfile = "3.27"
+
+[lints]

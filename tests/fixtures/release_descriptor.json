@@ -1,0 +1,13 @@
+{
+  "format_version": 1,
+  "app_id": "demo-api",
+  "version": "1.0.0",
+  "revision_seq": 1,
+  "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+  "source_blob_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "build_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "requested_capabilities": [
+    "db:orders",
+    "kv:session:*"
+  ]
+}

@@ -1,0 +1,36 @@
+[package]
+name = "aisle-sync"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aisle-net = { path = "../aisle-net" }
+aisle-authz = { path = "../aisle-authz" }
+iroh = "=1.7.0"
+loro = "1.21.3"
+crdts = "7.3.2"
+tonic = { version = "0.14.11", features = ["transport", "codegen"] }
+tonic-prost = "0.14.11"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-core = "0.3"
+async-trait = "0.1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.2"
+
+[build-dependencies]
+tonic-prost-build = "=0.14.11"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+tempfile = "3"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = "0.5"
+
+[lints]

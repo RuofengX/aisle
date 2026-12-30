@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package aisle.test.v1;
+
+// 测试与示例用的标准服务定义：验证 SvcChannel 可直接交给 tonic-prost-build 生成的
+// FooClient<FooService 类型> 使用。
+service Foo {
+  rpc Echo(EchoRequest) returns (EchoReply);
+  rpc WriteOnce(WriteRequest) returns (WriteReply);
+}
+
+message EchoRequest {
+  string text = 1;
+}
+
+message EchoReply {
+  string text = 1;
+  string instance_id = 2;
+}
+
+message WriteRequest {
+  string id = 1;
+  string value = 2;
+}
+
+message WriteReply {
+  bool stored = 1;
+}

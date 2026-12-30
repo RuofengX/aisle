@@ -1,0 +1,75 @@
+// 通用 L3 虚拟网络能力（aisle.net.v1）：挂在实例数据面 `service.sock` 的 tonic
+// 服务端上，供 `aisle-vpn` 等需要逐跳 IP 包的 app 使用。
+//
+// 身份只取自 `service.sock` 所在实例目录；每一次调用还必须附带实例能力令牌，
+// 令牌 `right` 须含 `net:l3 send` 与 `net:l3 receive`（本机主人显式审批，不可自动继承）。
+syntax = "proto3";
+
+package aisle.net.v1;
+
+message NetInfoRequest {}
+
+message NetInfoResponse {
+  // 本节点 EndpointId（64 字符小写 hex）。
+  string endpoint_id_hex = 1;
+  // 本节点虚拟 IPv6（标准 IPv6 文本形式）。
+  string virtual_ipv6 = 2;
+  // 网络前缀：高 64 位 prefix 的 16 字符小写 hex（无 `0x` 前缀）。
+  string prefix_hex = 3;
+  // 当前有效成员（未过期未吊销）的 EndpointId ↔ 虚拟 IPv6 映射；不泄露非成员。
+  repeated NetPeer peers = 4;
+  // 本机主人是否已为本实例（app_id）批准 `tun` 沙箱 profile。
+  bool tun_mode_approved = 5;
+}
+
+message NetPeer {
+  string endpoint_id_hex = 1;
+  string virtual_ipv6 = 2;
+  // Magic DNS 设备名：由成员令牌 `name()` fact 规范化并去重（小写、仅 [a-z0-9-]、
+  // 无首尾 `-`、连续 `-` 合并、≤63 字符；空则回退 endpoint hex 前 12 位）。
+  // 重名时按 endpoint_id_hex 字典序确定性裁决：先者裸名，后加 `-2`、`-3`…
+  string display_name = 3;
+}
+
+// 一个完整的 IPv6 包（40 字节固定头 + payload，上限 2048 字节）。
+message NetPacket {
+  bytes packet = 1;
+}
+
+// 跨节点 TCP 字节流的首帧：目标成员的虚拟 IPv6 与目标 TCP 端口。
+message NetStreamOpen {
+  string target_virtual_ipv6 = 1;
+  uint32 port = 2;
+}
+
+// 字节数据（双向）。
+message NetStreamData {
+  bytes payload = 1;
+}
+
+// 显式半关闭（发送方不再写，读方向仍可继续）。
+message NetStreamClose {
+  string reason = 1;
+}
+
+// 一条跨节点字节流上的帧。第一个请求帧必须是 `open`。
+message NetStreamFrame {
+  oneof frame {
+    NetStreamOpen open = 1;
+    NetStreamData data = 2;
+    NetStreamClose close = 3;
+  }
+}
+
+service NetService {
+  rpc NetInfo(NetInfoRequest) returns (NetInfoResponse);
+  // 双向流：app 推本机发出的 IPv6 包，并接收送达本机的 IPv6 包。
+  rpc Tunnel(stream NetPacket) returns (stream NetPacket);
+  // 跨节点字节流（通用 L3/TCP 流）：第一个请求帧带目标虚拟 IPv6 与 TCP 端口，
+  // 后续帧为字节数据与显式半关闭。核心按虚拟地址反查成员并经逐跳隧道（可多跳）
+  // 送到目标节点，由目标节点的 `aisled` 只向回环 `127.0.0.1:<port>` 拨号（受该节点
+  // `vpn_allowed_tcp_ports` 白名单约束），然后双向纯字节透传。
+  // 权限：与 Tunnel 相同，需 `net:l3 send` 与 `net:l3 receive`（本机主人显式审批，
+  // 不可自动继承）。成员/能力被吊销即关流。
+  rpc OpenStream(stream NetStreamFrame) returns (stream NetStreamFrame);
+}

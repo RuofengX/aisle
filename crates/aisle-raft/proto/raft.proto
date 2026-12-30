@@ -1,0 +1,83 @@
+// Raft gRPC wire schema for aisle-raft (tonic + prost).
+//
+// NOTE: kept inside `crates/aisle-raft/proto` during isolated-crate development; migrate to the
+// repository root `proto/` directory (owned by `aisle-proto`) once the workspace is assembled.
+// Payload bytes (`body`) carry openraft's serde-enabled request/response structs encoded with
+// bincode (legacy config), which keeps full fidelity with openraft 0.10.2 types (membership
+// configs, conflict hints, votes, entries) while avoiding a brittle second re-encoding of
+// openraft's internal types.
+
+syntax = "proto3";
+package aisle.raft.v1;
+
+service AisleRaftTransport {
+  // Log replication (AppendEntries carrying entries) on the replication connection.
+  rpc AppendEntries (Envelope) returns (Reply);
+  // Heartbeats on the dedicated heartbeat connection so snapshots/backlogs never block liveness.
+  rpc Heartbeat (Envelope) returns (Reply);
+  rpc Vote (Envelope) returns (Reply);
+  rpc TransferLeader (Envelope) returns (Reply);
+  // Chunked full snapshot stream; target installs via Raft::install_full_snapshot only after
+  // all bytes arrive and hash verification passes.
+  rpc FullSnapshot (stream SnapshotChunk) returns (Reply);
+
+  // Domain-level forwarding so a follower can internally forward writes/queries to the leader.
+  rpc ForwardExecute (ForwardEnvelope) returns (ForwardReply);
+  rpc ForwardQuery (ForwardEnvelope) returns (ForwardReply);
+  rpc ForwardTx (ForwardTxEnvelope) returns (ForwardReply);
+}
+
+message Envelope {
+  uint64 group_id = 1;
+  uint64 sender_node_id = 2;
+  bytes sender_pubkey = 3;
+  bytes target_pubkey = 4;
+  // For Vote: 0 = RequestVote, 1 = PreVote. Unused (0) for other methods.
+  uint32 rpc_kind = 5;
+  bytes body = 6;
+}
+
+message Reply {
+  bytes body = 1;
+}
+
+message SnapshotChunk {
+  // Present only on the first chunk; carries sender/target/group identity for peer auth.
+  Envelope meta = 1;
+  // Present only on the first chunk: bincode of AisleVote and AisleSnapshotMeta respectively.
+  bytes vote = 2;
+  bytes snapshot_meta = 3;
+  bytes data = 4;
+  uint64 total_bytes = 5;
+  bytes sha256 = 6;
+  bool done = 7;
+}
+
+message ForwardEnvelope {
+  Envelope meta = 1;
+  string sql = 2;
+  // bincode of Vec<SqlValue>
+  bytes params = 3;
+  string request_id = 4;
+  // 0 = initial hop from client request; 1 = already forwarded once (never forward again).
+  uint32 hop = 5;
+  // Only used for ForwardQuery: true = LINEARIZABLE (ReadIndex on leader), false = LOCAL_SNAPSHOT.
+  bool linearizable = 6;
+  uint64 timeout_ms = 7;
+}
+
+message ForwardTxEnvelope {
+  Envelope meta = 1;
+  // 1 = Begin, 2 = TxExecute, 3 = TxQuery, 4 = Commit, 5 = Rollback.
+  uint32 op = 2;
+  uint64 session_id = 3;
+  string sql = 4;
+  // bincode of Vec<SqlValue>
+  bytes params = 5;
+  uint64 timeout_ms = 6;
+}
+
+message ForwardReply {
+  // bincode of ForwardReplyWire
+  bytes body = 1;
+}

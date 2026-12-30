@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package aisle.join.v1;
+
+// 新成员入网引导服务（承载在 ALPN `aisle/join/1` 上的标准 gRPC）。
+//
+// 流程见 docs/prd/network.md §5：新节点提交由网络根钥离线签发的 Biscuit
+// 成员令牌；服务端用 aisle-authz 验证签名、TTL、吊销状态，并核对令牌内的
+// `node` 字段与 TLS 已认证的 `conn.remote_id()` 一致，通过后登记成员。
+service JoinService {
+  // 提交成员令牌，成功后在引导节点登记该成员并触发内部同步分发。
+  rpc Join(JoinRequest) returns (JoinResponse);
+
+  // 查询当前网络是否接受入网（不泄露成员表内容）。
+  rpc Handshake(JoinHandshakeRequest) returns (JoinHandshakeResponse);
+}
+
+message JoinRequest {
+  // 标准 Biscuit 令牌的 URL-safe Base64（与网络根钥签发格式一致）。
+  // 这是令牌的官方序列化编码，不是自造信封。
+  string member_token_base64 = 1;
+
+  // 申请加入的可读节点名（仅提示，不参与身份判定）。
+  string display_name = 2;
+}
+
+message JoinResponse {
+  // 已登记的节点公钥小写十六进制（EndpointId）。
+  string endpoint_id_hex = 1;
+  // 引导节点当前已知的成员数（仅统计信息）。
+  uint32 known_members = 2;
+}
+
+message JoinHandshakeRequest {}
+
+message JoinHandshakeResponse {
+  // 网络名，便于新节点确认对端属于目标网络。
+  string network_name = 1;
+  // 引导节点自身 EndpointId（小写十六进制）。
+  string endpoint_id_hex = 2;
+  // 成员令牌允许的最大字节数，客户端可据此裁剪。
+  uint32 max_token_bytes = 3;
+}

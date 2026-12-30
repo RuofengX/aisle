@@ -1,0 +1,148 @@
+syntax = "proto3";
+
+package aisle.runtime.v1;
+
+// 每个应用实例一条由 aisled supervisor 预绑定的私有 socket 承载的运行时
+// gRPC 接口（标准 fd 传递，见 docs/prd/authz.md §8）。
+// 实例用这套接口注册身份、拿/续签短时能力令牌、获取受控下游连接描述。
+service RuntimeService {
+  // 实例启动后首调：声明自身应用/实例标识与申请的能力，换取应用实例密钥
+  // 与初始短时能力令牌。
+  rpc RegisterInstance(RegisterInstanceRequest) returns (RegisterInstanceResponse);
+
+  // SDK 使用的续签入口（与 RenewCapability 语义相同，字段含续签建议时间）。
+  rpc RenewToken(RenewTokenRequest) returns (RenewTokenResponse);
+
+  // 查询下游服务的健康实例端点列表。
+  rpc OpenChannel(OpenChannelRequest) returns (OpenChannelResponse);
+
+  // 令牌即将过期时续签；aisled 重新校对实例仍存活与权限未变。
+  rpc RenewCapability(RenewCapabilityRequest) returns (RenewCapabilityResponse);
+
+  // 上报实例健康与元数据（租约续期）。
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // 注册应用实例自己的 gRPC 服务健康状态（与 tonic-health 对齐）。
+  rpc ReportHealth(ReportHealthRequest) returns (ReportHealthResponse);
+
+  // 获取访问下游服务（svc/db/kv/queue）所需的统一寻址信息与连接约束。
+  rpc ResolveService(ResolveServiceRequest) returns (ResolveServiceResponse);
+}
+
+message RegisterInstanceRequest {
+  string instance_id = 1;
+  string service_name = 2;
+  string app_id = 3;
+  repeated string requested_capabilities = 4;
+  repeated string placements = 5;
+  string revision_name = 6;
+  repeated string labels = 7;
+}
+
+message CapabilityRequested {
+  string kind = 1;
+  string resource = 2;
+  repeated string operations = 3;
+}
+
+message RegisterInstanceResponse {
+  string instance_id = 1;
+  string endpoint_id = 2;
+  bytes instance_public_key = 3;
+  string capability_token = 4;
+  int64 expires_at_unix_secs = 5;
+  int64 renew_after_unix_secs = 6;
+  string service_address = 7;
+  repeated CapabilityRequested pending_capabilities = 8;
+  string connection_name = 9;
+}
+
+message RenewCapabilityRequest {
+  string instance_id = 1;
+  string capability_token_base64 = 2;
+}
+
+message RenewCapabilityResponse {
+  string capability_token_base64 = 1;
+  int64 expires_at_unix = 2;
+}
+
+message HeartbeatRequest {
+  string instance_id = 1;
+  string service_name = 2;
+  string revision_name = 3;
+  string version = 4;
+  repeated string labels = 5;
+  uint32 capacity = 6;
+  // 单调递增序号，避免 iroh-gossip 90 秒重复内容去重吞掉心跳。
+  uint64 seq = 7;
+  // 随机 nonce，配合 seq 进一步避免内容重复。
+  bytes nonce = 8;
+  // 实例用自身应用实例密钥对该心跳载荷签名的标准 Ed25519 签名。
+  bytes signature = 9;
+  bool ready = 10;
+}
+
+message HeartbeatResponse {
+  // 租约过期时间（Unix 秒），实例据此调整续租节奏。
+  int64 expires_at_unix = 1;
+}
+
+message ReportHealthRequest {
+  bool serving = 1;
+  string detail = 2;
+}
+
+message ReportHealthResponse {}
+
+message ResolveServiceRequest {
+  string service_name = 1;
+  // 可选指定实例标识，留空时返回全部健康实例供 p2c 选择。
+  string instance_id = 2;
+}
+
+message ResolveServiceResponse {
+  repeated ServiceInstance instances = 1;
+}
+
+message ServiceInstance {
+  string service_name = 1;
+  string instance_id = 2;
+  string revision_name = 3;
+  // 实例所在节点的 EndpointId（小写十六进制）。
+  string endpoint_id_hex = 4;
+  string version = 5;
+  repeated string labels = 6;
+  uint32 capacity = 7;
+  bool ready = 8;
+  int64 lease_expires_at_unix = 9;
+}
+
+message RenewTokenRequest {
+  string instance_id = 1;
+  string capability_token = 2;
+}
+
+message RenewTokenResponse {
+  string capability_token = 1;
+  int64 expires_at_unix_secs = 2;
+  int64 renew_after_unix_secs = 3;
+}
+
+message OpenChannelRequest {
+  string service_name = 1;
+  string protocol = 2;
+}
+
+message OpenChannelResponse {
+  string service_name = 1;
+  repeated ChannelEndpoint endpoints = 2;
+}
+
+message ChannelEndpoint {
+  string instance_id = 1;
+  string endpoint_id = 2;
+  string address = 3;
+  string version = 4;
+  map<string, string> labels = 5;
+}

@@ -1,0 +1,37 @@
+[package]
+name = "aisle-publish"
+version = "0.1.0"
+edition = "2021"
+description = "aisle publish: 源码 bundle 分发、签名校验、沙箱 Cargo 构建、不可变 Revision、流量灰度与事件触发"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+blake3 = "1"
+thiserror = "2"
+semver = "1"
+async-trait = "0.1"
+minisign = "0.11"
+gix = { version = "0.91", default-features = false, features = ["revision", "sha1", "status", "dirwalk", "index", "blob-diff"] }
+cloudevents-sdk = { version = "0.9", features = ["http-binding"] }
+http = "1"
+croner = "4"
+chrono = "0.4"
+chrono-tz = "0.10"
+tar = "0.4"
+flate2 = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+futures-util = "0.3"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+minisign = "0.11"
+
+[lints]

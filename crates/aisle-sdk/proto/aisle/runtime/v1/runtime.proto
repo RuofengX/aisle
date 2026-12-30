@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package aisle.runtime.v1;
+
+// 本机私有 socket 上的运行时服务：实例注册、令牌续签与业务通道入口。
+// 该文件是本 crate 的权威线格式定义，由 build.rs 用 tonic-prost-build 生成。
+service RuntimeService {
+  rpc RegisterInstance(RegisterInstanceRequest) returns (RegisterInstanceResponse);
+  rpc RenewToken(RenewTokenRequest) returns (RenewTokenResponse);
+  rpc OpenChannel(OpenChannelRequest) returns (OpenChannelResponse);
+}
+
+message RegisterInstanceRequest {
+  string instance_id = 1;
+  string service_name = 2;
+  string app_id = 3;
+  repeated string requested_capabilities = 4;
+  repeated string placements = 5;
+}
+
+message RegisterInstanceResponse {
+  string instance_id = 1;
+  string endpoint_id = 2;
+  bytes instance_public_key = 3;
+  string capability_token = 4;
+  int64 expires_at_unix_secs = 5;
+  int64 renew_after_unix_secs = 6;
+  string service_address = 7;
+}
+
+message RenewTokenRequest {
+  string instance_id = 1;
+  string capability_token = 2;
+}
+
+message RenewTokenResponse {
+  string capability_token = 1;
+  int64 expires_at_unix_secs = 2;
+  int64 renew_after_unix_secs = 3;
+}
+
+message OpenChannelRequest {
+  string service_name = 1;
+  string protocol = 2;
+}
+
+message OpenChannelResponse {
+  string service_name = 1;
+  repeated ChannelEndpoint endpoints = 2;
+}
+
+message ChannelEndpoint {
+  string instance_id = 1;
+  string endpoint_id = 2;
+  string address = 3;
+  string version = 4;
+  map<string, string> labels = 5;
+}

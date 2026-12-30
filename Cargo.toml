@@ -1,6 +1,42 @@
-[package]
-name = "aisle"
-version = "0.1.0"
-edition = "2021"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
 
-[dependencies]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/aisle-project/aisle"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# 与 iroh 1.7 同源的 Ed25519 实现，用于在 EndpointId / Biscuit / Minisign 之间零拷贝转换公钥。
+ed25519-dalek = { version = "3.0.0", features = ["zeroize", "rand_core"] }
+# iroh 1.7 的 EndpointId / SecretKey 就是 Ed25519 公钥与种子。
+iroh-base = { version = "1.7.0", default-features = false, features = ["key"] }
+blake3 = "1.8.9"
+zeroize = { version = "1.8.0", features = ["zeroize_derive"] }
+thiserror = "2.0.18"
+hex = "0.4.3"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1"
+
+# 令牌与签名（S5 白名单）。
+biscuit-auth = { version = "7.1.0", default-features = false, features = ["regex-full"] }
+minisign = { version = "0.11.0", default-features = false }
+minisign-verify = "0.3.2"
+age = { version = "0.13.0", default-features = false, features = ["armor"] }
+
+# gRPC / Protobuf 共享契约。
+tonic = { version = "0.14.11", default-features = false, features = ["codegen", "transport", "router", "server"] }
+tonic-prost = "0.14.11"
+prost = "0.14.1"
+tonic-prost-build = "0.14.11"
+prost-build = "0.14.1"
+protoc-bin-vendored = "3.3.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.cargo]
+missing_lints_inheritance = "allow"

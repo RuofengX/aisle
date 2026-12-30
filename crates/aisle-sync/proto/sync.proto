@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package aisle.sync.v1;
+
+// 运行在固定 ALPN b"aisle/sync/1" 上的对账与增量同步流。
+// loro_update 是 Loro 官方导出的二进制 update 字节；revoked_ids 是官方
+// Biscuit revocation_identifiers() 原始字节（不是 Base64 文本）。
+message SyncFrame {
+  oneof body {
+    SyncHello hello = 1;
+    SyncDelta delta = 2;
+  }
+}
+
+message SyncHello {
+  bytes version_vector = 1;
+  repeated bytes revoked_ids = 2;
+}
+
+message SyncDelta {
+  bytes loro_update = 1;
+  repeated bytes revoked_ids = 2;
+  // 对端只在握手确认帧中回带自己的 VersionVector，发起方据此补发自己的增量。
+  bytes peer_version_vector = 3;
+  uint64 delta_id = 4;
+  uint64 ack_for = 5;
+}
+
+message RevocationDelta {
+  repeated bytes revoked_ids = 1;
+}
+
+service SyncService {
+  rpc Exchange(stream SyncFrame) returns (stream SyncFrame);
+}

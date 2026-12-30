@@ -1,0 +1,42 @@
+[package]
+name = "aisle-net"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iroh = "=1.7.0"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tonic = { version = "=0.14.11", default-features = false, features = ["transport", "codegen", "router"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+tower = { version = "0.5", features = ["util"] }
+futures-core = "0.3"
+futures-util = "0.3"
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+
+prost = "0.14"
+tonic-prost = "=0.14.11"
+blake3 = "1"
+babel-protocol = "0.8.1"
+ipnet = "2.12.1"
+iroh-blobs = "=0.105.0"
+iroh-gossip = "=0.103.0"
+rand = "0.9"
+iroh-mdns-address-lookup = "=0.6.1"
+iroh-tickets = "1.0.0"
+url = "2"
+biscuit-auth = { version = "7.1.0", default-features = false, features = ["regex-full"] }
+
+[build-dependencies]
+tonic-prost-build = "=0.14.11"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+h2 = "0.4"
+tempfile = "3"
+
+[lints]
+workspace = true

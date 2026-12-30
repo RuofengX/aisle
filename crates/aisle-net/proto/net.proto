@@ -1,0 +1,82 @@
+// Internal S2 protocol carried on b"aisle/net/1".
+//
+// This is NOT an application handshake: the iroh QUIC/TLS connection is already
+// authenticated and member-admitted by EndpointHooks. The frames below only
+// relay an opaque byte stream hop-by-hop toward a final target EndpointId.
+//
+// Deliberately absent: any list of intermediate nodes, any `seen` loop table.
+// A relay header carries only the final target, the requested ALPN, the
+// originating member and a decrementing remaining-hop budget.
+
+syntax = "proto3";
+
+package aisle.net.v1;
+
+// First frame on a relay stream. Later hops receive it from a member upstream
+// whose TLS remote_id becomes `previous_hop`; `origin_endpoint_id` is filled by
+// the first hop from its own TLS remote_id and stays unchanged afterwards.
+message RelayHeader {
+  // Final destination EndpointId (32-byte Ed25519 public key).
+  bytes target_endpoint_id = 1;
+  // Hop budget remaining when this frame is received; decremented per hop.
+  uint32 remaining_hops = 2;
+  // ALPN of the application protocol requested at the final target.
+  bytes alpn = 3;
+  // Member that originated the stream. Empty only on the first hop, where the
+  // relay fills it from the authenticated TLS peer.
+  bytes origin_endpoint_id = 4;
+  // Opaque application parameters for the final target's LocalDialer. Relays
+  // forward them unchanged and never inspect them. Used by `aisle/net/stream/1`
+  // to carry the 2-byte big-endian target TCP port (`NetService.OpenStream`).
+  bytes parameters = 5;
+}
+
+// Opaque inline payload bytes. Relays never inspect the inner protocol
+// (gRPC/HTTP2, RESP, etc.).
+message RelayData {
+  bytes payload = 1;
+}
+
+// Explicit half-close / refusal notification within an established stream.
+// Out-of-band transport errors still use standard gRPC status codes.
+message RelayClose {
+  string reason = 1;
+}
+
+message RelayFrame {
+  oneof frame {
+    RelayHeader header = 1;
+    RelayData data = 2;
+    RelayClose close = 3;
+  }
+}
+
+// One RFC 8966 Babel protocol datagram. `sequence` is local diagnostics only:
+// loop prevention and route feasibility come from Babel's own feasibility
+// condition, never from a `seen` list. Each `packet` holds exactly one complete
+// Babel datagram produced by babel_protocol::encode_packets; gRPC framing and
+// Babel wire framing are not conflated.
+message BabelEnvelope {
+  bytes packet = 1;
+  uint64 sequence = 2;
+}
+
+// One complete IPv6 packet carried hop-by-hop between member nodes on the
+// `aisle/net/1` `Packet` stream. The bytes are the raw IP packet (40-byte
+// fixed header + payload); relays forward the whole packet unchanged. Named
+// `IpPacket` (not `NetPacket`) to stay distinguishable from the application
+// facing `aisle.net.v1.NetPacket` in `proto/aisle/net/v1/net.proto`.
+message IpPacket {
+  bytes packet = 1;
+}
+
+// Hop-by-hop stream relay, Babel route exchange and per-packet L3 forwarding.
+// All three share the `aisle/net/1` ALPN.
+service NetTunnel {
+  rpc Relay(stream RelayFrame) returns (stream RelayFrame);
+  rpc Babel(stream BabelEnvelope) returns (stream BabelEnvelope);
+  // Bidirectional stream of raw IPv6 packets. The sender's identity is the
+  // TLS-authenticated `conn.remote_id()`; any packet returned on the same
+  // stream is addressed back to that same member.
+  rpc Packet(stream IpPacket) returns (stream IpPacket);
+}
