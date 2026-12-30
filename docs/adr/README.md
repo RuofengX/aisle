@@ -12,3 +12,4 @@
 | [0006](0006-unified-ed25519-and-age-keys.md) | 身份统一 Ed25519、静态密钥用标准 `age` 加密、发布用 Minisign |
 | [0007](0007-multihop-hop-by-hop-routing.md) | 组网层内建自动路由与多跳逐跳转发（Babel 模型优先、方案甲、TTL 防环、逐段加密） |
 | [0008](0008-embedded-base-and-unified-app-publish.md) | `aisled` 底座纯内嵌、单一 `aisle app publish` 入口、`gix` 优先与内嵌释放 YubiKey 插件 |
+| [0009](0009-aisle-vpn-first-aisle-app.md) | aisle 生态 = 核心 + aisle apps；`aisle-vpn` 作为第一个 app，核心只提供通用 L3 逐跳能力 |

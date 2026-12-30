@@ -1,0 +1,32 @@
+# aisle publish 示例：标准 Compose Spec 子集 + 官方 x-aisle 扩展字段。
+# 发布入口统一是 `aisle app publish -f examples/compose.yaml`。
+services:
+  sdk-app:
+    command: ["./sdk-app"]
+    environment:
+      APP_ENV: "production"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["HTTP", "/_/health"]
+      interval: 10s
+      timeout: 3s
+    deploy:
+      replicas: 3
+      placement:
+        constraints:
+          - node.labels.role == worker
+    x-aisle:
+      source: "./sdk-app"
+      capabilities:
+        db: ["orders"]
+        kv: ["demo:*"]
+        services: []
+      scale:
+        min-scale: 0
+        max-scale: 3
+      triggers:
+        - id: periodic-tick
+          type: ping-source
+          schedule: "*/5 * * * * *"
+          timezone: "UTC"

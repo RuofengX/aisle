@@ -56,9 +56,17 @@ aisle 的应用运行时明确划分为四类，由 SDK 统一提供访问入口
 | **kv 和 queue** | 高速缓存（内存键值与轻量队列） | Redis **RESP2/RESP3** 公开协议 | `redis-protocol` 解析 + `moka` 内存引擎（纯库内嵌于 `aisled`，不支持 Streams/Lua/落盘） | 按 key/队列名一致性哈希定位节点；容量上限 + TTL/LRU 淘汰；故障可重建或重放，不承诺跨节点持久副本 | **易失内存缓存**：可能因节点宕机丢失，持久事实必须落 `db` |
 | **publish** | 类 Serverless 的 CI/CD 范式 | Git bundle + Minisign + Cargo/`just` + Compose Spec + OpenFaaS HTTP + CloudEvents + Knative 生命周期 | `iroh-blobs` 源码分发 + 沙箱构建 + `aisled` 进程托管与路由网关 | 不可变 `Revision`；`traffic` 百分比灰度；构建/就绪失败保留旧版本；`min-scale`/`max-scale` 弹性伸缩（支持 scale-to-zero 缓冲唤醒） | 源码历史与每个 `Revision` 目录不可变保留；发布描述有签名可审计 |
 
-四者的关系：**`publish` 负责把代码构建并部署成运行着的 `svc`（或带状态的组合服务）；`svc` 在运行中通过统一寻址调用 `db`（持久事实）和 `kv`/`queue`（高速缓存与异步队列）；所有跨机访问统一由底座提供加密连接与 Biscuit 权限控制。**
+四者的关系（**`aisle-vpn` 等 app 与这些形态的关系见 §3.5**）：**`publish` 负责把代码构建并部署成运行着的 `svc`（或带状态的组合服务）；`svc` 在运行中通过统一寻址调用 `db`（持久事实）和 `kv`/`queue`（高速缓存与异步队列）；所有跨机访问统一由底座提供加密连接与 Biscuit 权限控制。**
 
 > **应用场景示例（普通 `aisle app`，不是内核功能）**：比如一个「出口代理」场景，可以用普通应用的方式实现——写一个监听本机回环端口的用户态 SOCKS5 程序，再加一个用 `aisle-sdk` 编写、部署在有公网出口的成员节点上的 `exit-svc` 微服务，通过 `aisle app publish` 像其他应用一样发布、扩缩容和授予 Biscuit 权限。它只是基于底座 `svc` 能力搭建的一个**普通应用示例**，不进 `aisled` 内核、不占用平台专用内核命令、也不是系统级流量管理。
+
+## 3.5 aisle 生态：aisle 核心 + aisle apps
+
+aisle 只交付两样东西：**aisle 核心**与**各种 aisle app**。
+
+- **aisle 核心**（`aisled` 及 S1~S7 基础 crate）：只提供所有应用共享的通用底座——组网与加密连接、成员准入、Babel 自动多跳、Raft/SQL、内嵌缓存队列、ACL/能力令牌、发布与沙箱进程监管。**核心不内置任何具体业务功能**；需要新能力时，优先以核心的通用契约暴露给应用，而不是把产品塞进核心。
+- **aisle app**：用 `aisle-sdk` 编写、经 `aisle app publish` 发布的原生 Rust 独立进程；与用户应用同等的进程模型、沙箱与能力令牌。服务目录、软件源仓库等内置网络服务同样是 app。
+- **第一个一等公民 aisle app 是 `aisle-vpn`**（设计稿见 [vpn-app.md](prd/vpn-app.md) 与 [ADR 0009](adr/0009-aisle-vpn-first-aisle-app.md)）：让未改代码的传统 TCP/IP 程序通过虚拟 IPv6 与其它成员节点互通。它有两种模式——默认的回环 SOCKS5 代理（零特权）与需管理员 `setcap` + 本机主人显式批准的 TUN 模式（`CAP_NET_ADMIN`）；核心只提供通用的 `NetService` 隧道与逐跳 IPv6 转发能力，TUN 设备、端口策略、用户态交互全部在 app 里。
 
 ## 4 分层架构与模块边界
 
@@ -68,7 +76,7 @@ aisle 的应用运行时明确划分为四类，由 SDK 统一提供访问入口
 | --- | --- | --- | --- |
 | S1 | `aisle-crypto` | 哈希（BLAKE3）、密钥编码、签名/验签工具薄封装 | `iroh` 密钥类型、`ed25519-dalek`、`blake3`、`biscuit-auth`、`minisign` |
 | S2 | `aisle-net` | iroh 端点管理、ALPN 路由、`EndpointHooks` 成员准入、自建 relay/发现、Blob 与广播通道 | `iroh` 1.7、`iroh-blobs`、`iroh-gossip`、自建 `iroh-relay` / `iroh-dns-server` |
-| S3 | `aisle-sync` / 可选 `aisle-vpn` | 协同状态增量同步（loro）、吊销集同步（GSet）、心跳目录；可选 TUN IPv6 兼容接入 | `loro`、`crdts`；`tun-rs`（可选） |
+| S3 | `aisle-sync` | 协同状态增量同步（loro）、吊销集同步（GSet）、心跳目录 | `loro`、`crdts` |
 | S4 | `aisle-raft` | Raft 组宿主、分片映射、强一致 KV/SQL 状态机；`voters>=3` 强制校验 | `openraft` 0.10、`hiqlite-wal`、`hiqlite`（`external-state-machine`）、`jumphash` |
 | S5 | `aisle-authz` | 成员令牌与能力令牌离线验证、衰减与吊销检查、开发者发布钥信任、本机策略匹配 | `biscuit-auth` 7.1、`minisign-verify`、`age` 0.13 |
 | S6 | `aisle-node`（`aisled`）+ `aisle-services` | 进程拉起监管、沙箱构建、放置调和、数据后端宿主、gRPC 管理与能力接口；内置网络服务（目录、元数据 KV、软件源） | `tonic`、`interprocess`、`landlock`、`seccompiler`、`caps`、`moka` |
