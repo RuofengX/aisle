@@ -18,4 +18,7 @@ jobs:
       - name: Run workspace tests
         env:
           CARGO_TERM_COLOR: always
-        run: cargo test --workspace --locked --no-fail-fast
+        # CI 上用串行测试（--test-threads=1）：真实多进程/多端口/时序敏感的
+        # 集成测试在 2 核 runner 上并发跑会互相争用资源造成假失败；本地开发
+        # 仍可用默认并发以加快速度。
+        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1

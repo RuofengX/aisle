@@ -13,7 +13,7 @@ use aisle_publish::orchestrator::{
     IngressConfig, IngressProxy, RevisionController, RevisionControllerConfig, RevisionDeploySpec,
 };
 use aisle_publish::revision::{Revision, RevisionName, RevisionState, TrafficPlan, TrafficWeight};
-use aisle_publish::sandbox::{cancel_pair, BuildSandbox, LocalProcessSandbox, SandboxSpec};
+
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -103,108 +103,77 @@ async fn http_get_text(client: &reqwest::Client, url: &str) -> (StatusCode, Stri
     (status, body)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sandbox_explicit_env_passthrough_and_ambient_secret_isolation() {
-    let work = tempfile::tempdir().unwrap();
-    let secret_key = format!("AISLE_TEST_FAKE_TOKEN_{}", std::process::id());
-    let secret_val = "ambient-secret-must-never-leak-9f8e7d";
-    // edition 2021 下 set_var 安全；使用本测试独有键名，结束后删除，不影响并行测试。
-    std::env::set_var(&secret_key, secret_val);
-    std::env::set_var("AISLE_RUNTIME_FD", "9999");
+/// 子进程环境构造（纯函数，不修改进程级环境变量，并行测试安全）：
+/// 同一断言集合覆盖「显式变量透传 + 宿主秘密/平台敏感键不透传 + allow_env_keys 白名单 + 空值。
+#[test]
+fn sandbox_child_env_passthrough_and_secret_isolation() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use aisle_publish::sandbox::{LocalProcessSandbox, is_platform_host_secret_env};
 
-    // 1. 默认沙箱：ambient 秘密与未显式指定的 AISLE_RUNTIME_FD 不透传；显式 PORT / FD / ID / PATH 透传。
-    let sandbox = LocalProcessSandbox::new();
-    let mut spec = SandboxSpec::build_default(work.path());
-    spec.env = vec![
-        ("PORT".into(), "18080".into()),
-        ("AISLE_RUNTIME_FD".into(), "42".into()),
-        ("AISLE_INSTANCE_ID".into(), "inst-explicit-1".into()),
-        ("PATH".into(), "/usr/bin:/bin".into()),
-    ];
-    let (cancel, _handle) = cancel_pair();
-    let outcome = sandbox
-        .run(
-            "/bin/sh",
-            &["-c".into(), "env".into()],
-            &spec,
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    assert!(outcome.success, "沙箱子进程应成功执行");
-    let env_text = outcome
-        .logs
-        .iter()
-        .map(|l| l.line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let has = |line: &str| env_text.lines().any(|l| l == line);
-    assert!(has("PORT=18080"), "显式 PORT 应透传:\n{env_text}");
-    assert!(
-        has("AISLE_RUNTIME_FD=42"),
-        "显式 AISLE_RUNTIME_FD 应透传:\n{env_text}"
-    );
-    assert!(has("AISLE_INSTANCE_ID=inst-explicit-1"));
-    assert!(has("PATH=/usr/bin:/bin"));
-    assert!(
-        !env_text.contains(secret_val),
-        "绝不应泄露宿主 ambient 秘密"
-    );
+    let mut ambient = BTreeMap::new();
+    // 宿主 ambient：包含合法白名单键与必须被挡住的敏感/秘密键。
+    ambient.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    ambient.insert("HOME".to_string(), "/home/dev".to_string());
+    ambient.insert("AISLE_RUNTIME_FD".to_string(), "9999".to_string());
+    ambient.insert("AISLE_TEST_FAKE_TOKEN_1".to_string(), "ambient-secret".to_string());
+    ambient.insert("GITHUB_TOKEN".to_string(), "gh-secret".to_string());
 
-    // ambient 的 AISLE_RUNTIME_FD 在未显式指定时也不偷带（另跑一份只有 PORT 的 spec）。
-    let mut spec2 = SandboxSpec::build_default(work.path());
-    spec2.env = vec![("PORT".into(), "18081".into())];
-    let outcome2 = sandbox
-        .run(
-            "/bin/sh",
-            &["-c".into(), "env".into()],
-            &spec2,
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    let env2: String = outcome2
-        .logs
-        .iter()
-        .map(|l| format!("{}\n", l.line))
+    // 1) 无白名单：显式 PORT / FD / ID / PATH 透传；宿主 secret 与未显式指定的
+    //    AISLE_RUNTIME_FD 不透传。
+    let mut explicit = BTreeMap::new();
+    explicit.insert("PORT".to_string(), "18080".to_string());
+    explicit.insert("AISLE_RUNTIME_FD".to_string(), "42".to_string());
+    explicit.insert("AISLE_INSTANCE_ID".to_string(), "inst-explicit-1".to_string());
+    explicit.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    // 显式写入的平台宿主内部前缀（AISLE_HOST_/AISLE_INTERNAL_/AISLE_DAEMON_）一律拒绝。
+    explicit.insert("AISLE_HOST_SECRET".to_string(), "must-not-pass".to_string());
+    let out = LocalProcessSandbox::compute_child_env(&ambient, &explicit, None);
+    assert_eq!(out.get("PORT").map(String::as_str), Some("18080"));
+    assert_eq!(out.get("AISLE_RUNTIME_FD").map(String::as_str), Some("42"));
+    assert_eq!(out.get("AISLE_INSTANCE_ID").map(String::as_str), Some("inst-explicit-1"));
+    assert_eq!(out.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    assert_eq!(out.get("HOME").map(String::as_str), Some("/home/dev"));
+    // 宿主 ambient 里的 secret 绝不泄露；平台敏感前缀即使显式写入也被过滤。
+    assert!(!out.contains_key("AISLE_TEST_FAKE_TOKEN_1"));
+    assert!(!out.contains_key("GITHUB_TOKEN"));
+    assert!(!out.contains_key("AISLE_HOST_SECRET"));
+    assert!(is_platform_host_secret_env("AISLE_HOST_SECRET"));
+    assert!(!is_platform_host_secret_env("GITHUB_TOKEN"));
+    // 显式写入的普通应用变量（即便名字像 secret）按契约透传：显式即主人声明。
+    let mut explicit_ok = BTreeMap::new();
+    explicit_ok.insert("APP_API_TOKEN".to_string(), "app-defined".to_string());
+    let out_ok = LocalProcessSandbox::compute_child_env(&ambient, &explicit_ok, None);
+    assert_eq!(out_ok.get("APP_API_TOKEN").map(String::as_str), Some("app-defined"));
+
+    // 2) 没有显式 FD 时，ambient 里的 AISLE_RUNTIME_FD 也不偷带。
+    let mut only_port = BTreeMap::new();
+    only_port.insert("PORT".to_string(), "18081".to_string());
+    let out2 = LocalProcessSandbox::compute_child_env(&ambient, &only_port, None);
+    assert_eq!(out2.get("PORT").map(String::as_str), Some("18081"));
+    assert!(!out2.contains_key("AISLE_RUNTIME_FD"));
+    assert!(!out2.contains_key("AISLE_TEST_FAKE_TOKEN_1"));
+
+    // 3) allow_env_keys 白名单：只放行白名单内显式键。
+    let allow: BTreeSet<String> = ["PORT", "AISLE_RUNTIME_FD", "PATH"]
+        .into_iter()
+        .map(str::to_string)
         .collect();
-    assert!(env2.contains("PORT=18081\n"));
-    assert!(!env2.contains("AISLE_RUNTIME_FD="));
+    let mut spec3 = BTreeMap::new();
+    spec3.insert("PORT".to_string(), "18082".to_string());
+    spec3.insert("AISLE_RUNTIME_FD".to_string(), "77".to_string());
+    spec3.insert("AISLE_INSTANCE_ID".to_string(), "should-be-filtered".to_string());
+    spec3.insert("APP_PUBLIC_FLAG".to_string(), "filtered-out".to_string());
+    let out3 = LocalProcessSandbox::compute_child_env(&ambient, &spec3, Some(&allow));
+    assert_eq!(out3.get("PORT").map(String::as_str), Some("18082"));
+    assert_eq!(out3.get("AISLE_RUNTIME_FD").map(String::as_str), Some("77"));
+    assert!(!out3.contains_key("AISLE_INSTANCE_ID"));
+    assert!(!out3.contains_key("APP_PUBLIC_FLAG"));
 
-    // 2. 配置 allow_env_keys 白名单：只放行白名单内显式键。
-    let restricted = LocalProcessSandbox::with_allow_env_keys(["PORT", "AISLE_RUNTIME_FD", "PATH"]);
-    let mut spec3 = SandboxSpec::build_default(work.path());
-    spec3.env = vec![
-        ("PORT".into(), "18082".into()),
-        ("AISLE_RUNTIME_FD".into(), "77".into()),
-        ("AISLE_INSTANCE_ID".into(), "should-be-filtered".into()),
-        ("APP_PUBLIC_FLAG".into(), "filtered-out".into()),
-    ];
-    let outcome3 = restricted
-        .run(
-            "/bin/sh",
-            &["-c".into(), "env".into()],
-            &spec3,
-            None,
-            &cancel,
-        )
-        .await
-        .unwrap();
-    assert!(outcome3.success);
-    let env3: String = outcome3
-        .logs
-        .iter()
-        .map(|l| format!("{}\n", l.line))
-        .collect();
-    assert!(env3.contains("PORT=18082\n"));
-    assert!(env3.contains("AISLE_RUNTIME_FD=77\n"));
-    assert!(!env3.contains("should-be-filtered"));
-    assert!(!env3.contains("APP_PUBLIC_FLAG"));
-
-    std::env::remove_var(&secret_key);
-    std::env::remove_var("AISLE_RUNTIME_FD");
+    // 4) 显式空值透传为空串（调用方显式清空某变量）。
+    let mut clear = BTreeMap::new();
+    clear.insert("PATH".to_string(), String::new());
+    let out4 = LocalProcessSandbox::compute_child_env(&ambient, &clear, None);
+    assert_eq!(out4.get("PATH").map(String::as_str), Some(""));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

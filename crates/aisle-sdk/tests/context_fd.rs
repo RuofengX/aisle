@@ -8,15 +8,16 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use aisle_sdk::app::{RUNTIME_FD_ENV, RUNTIME_SOCKET_ENV, discover_runtime_transport};
 use aisle_sdk::proto::aisle::db::v1::db_service_server::DbServiceServer;
 use aisle_sdk::proto::aisle::runtime::v1::runtime_service_server::RuntimeServiceServer;
 use aisle_sdk::proto::aisle::sys::v1::sys_service_server::SysServiceServer;
 use aisle_sdk::{AppContext, InstanceDeclaration, RuntimeTransport};
 use support::{MockRuntime, fd_is_open};
 
-/// 在已连接的 socketpair 服务端半端上运行 mock gRPC 服务。
-async fn serve_on_connected_stream(runtime: MockRuntime) -> tokio::task::JoinHandle<()> {
+/// 在已连接的 socketpair 服务端半端上运行 mock gRPC 服务；返回 (client fd, 服务任务)。
+///
+/// 不依赖任何进程级共享状态：fd 直接作为返回值，测试并行也互不干扰。
+async fn serve_on_connected_stream(runtime: MockRuntime) -> (i32, tokio::task::JoinHandle<()>) {
     let (client, server) = UnixStream::pair().expect("socketpair");
     let client_fd = unsafe { libc::dup(client.as_raw_fd()) };
     drop(client);
@@ -33,14 +34,8 @@ async fn serve_on_connected_stream(runtime: MockRuntime) -> tokio::task::JoinHan
             .serve_with_incoming(incoming)
             .await;
     });
-    // 把 client_fd 借道线程局部返回；简单起见存到环境里不行，改为返回值。
-    SERVER_FD.with(|_| {});
-    CLIENT_FD.store(client_fd, Ordering::SeqCst);
-    handle
+    (client_fd, handle)
 }
-
-use std::sync::atomic::AtomicI32;
-static CLIENT_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// 在 `drop(ctx)` 等待 tonic 后台连接任务释放接管的 fd 后，判断原 fd
 /// 是否已经关闭。用 `(st_dev, st_ino)` 而不是只看 `fcntl(F_GETFD)`：并行测试
@@ -71,15 +66,10 @@ fn fd_identity(fd: i32) -> (u64, u64) {
     assert_eq!(rc, 0, "fstat on dup'd fd must succeed");
     (st.st_dev, st.st_ino)
 }
-thread_local! {
-    static SERVER_FD: () = ();
-}
-
 #[tokio::test]
 async fn runtime_fd_ownership_and_real_grpc_registration() {
     let runtime = MockRuntime::new(support::temp_socket_path("fd"));
-    let handle = serve_on_connected_stream(runtime.clone()).await;
-    let client_fd = CLIENT_FD.load(Ordering::SeqCst);
+    let (client_fd, handle) = serve_on_connected_stream(runtime.clone()).await;
     assert!(client_fd >= 0);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -142,37 +132,48 @@ async fn non_socket_fd_is_rejected_without_being_closed() {
     unsafe { libc::close(fd) };
 }
 
-#[tokio::test]
-async fn env_fd_takes_priority_over_management_socket() {
-    // 该测试独占环境变量：cargo test 默认并行，单独一个测试进程内先检查/恢复。
-    let prev_fd = std::env::var(RUNTIME_FD_ENV).ok();
-    let prev_sock = std::env::var(RUNTIME_SOCKET_ENV).ok();
-    unsafe {
-        std::env::set_var(RUNTIME_FD_ENV, "7");
-        std::env::set_var(RUNTIME_SOCKET_ENV, "/tmp/should-not-be-used.sock");
-    }
-    let transport = discover_runtime_transport().expect("discover");
+#[test]
+fn env_fd_takes_priority_over_management_socket() {
+    // 用纯函数注入变量值，不修改进程级环境变量：与其它测试并行也安全，且同一
+    // 个测试一次性覆盖 fd 优先 / 回退 socket / 非法 fd / 空串 / 默认路径全部行为。
+    use aisle_sdk::app::resolve_runtime_transport;
+
+    // 1) 非空 fd 优先于 socket 路径。
+    let transport =
+        resolve_runtime_transport(Some("7"), Some("/tmp/should-not-be-used.sock"), None)
+            .expect("discover");
     match transport {
         RuntimeTransport::ConnectedFd(fd) => assert_eq!(fd, 7),
         other => panic!("expected ConnectedFd, got {other:?}"),
     }
-    unsafe {
-        std::env::remove_var(RUNTIME_FD_ENV);
-    }
-    let fallback = discover_runtime_transport().expect("fallback");
-    match fallback {
-        RuntimeTransport::Socket(path) => {
-            assert_eq!(path.to_string_lossy(), "/tmp/should-not-be-used.sock")
+
+    // 2) fd 为空/空白时回退到 socket 路径。
+    for empty in [None, Some(""), Some("   ")] {
+        let fallback = resolve_runtime_transport(empty, Some("/tmp/should-not-be-used.sock"), None)
+            .expect("fallback");
+        match fallback {
+            RuntimeTransport::Socket(path) => {
+                assert_eq!(path.to_string_lossy(), "/tmp/should-not-be-used.sock")
+            }
+            other => panic!("expected Socket fallback, got {other:?}"),
         }
-        other => panic!("expected Socket fallback, got {other:?}"),
     }
-    match prev_fd {
-        Some(v) => unsafe { std::env::set_var(RUNTIME_FD_ENV, v) },
-        None => {}
+
+    // 3) fd 非数字或负数立即报错（不静默回退到 socket）。
+    for bad in ["abc", "-1"] {
+        let err = resolve_runtime_transport(Some(bad), Some("/tmp/x.sock"), None)
+            .expect_err("invalid fd must be rejected");
+        assert!(matches!(err, aisle_sdk::SdkError::NotConnected(_)), "{err:?}");
     }
-    match prev_sock {
-        Some(v) => unsafe { std::env::set_var(RUNTIME_SOCKET_ENV, v) },
-        None => unsafe { std::env::remove_var(RUNTIME_SOCKET_ENV) },
+
+    // 4) 全空：回退默认管理 socket。
+    let default = resolve_runtime_transport(None, None, None).expect("default");
+    match default {
+        RuntimeTransport::Socket(path) => assert_eq!(
+            path.to_string_lossy(),
+            aisle_sdk::app::DEFAULT_MANAGEMENT_SOCKET
+        ),
+        other => panic!("expected default socket, got {other:?}"),
     }
 }
 

@@ -235,14 +235,17 @@ impl LocalProcessSandbox {
         self.allow_env_keys = keys.map(|it| it.into_iter().map(Into::into).collect());
     }
 
-    /// 供本地运行子进程复用的环境构造：最小 ambient 白名单 + 显式 env（不偷带宿主秘密）。
-    pub(crate) fn apply_clean_env(
-        cmd: &mut Command,
+    /// 计算最终要传给子进程的环境变量（纯函数，便于测试）：最小 ambient 白名单
+    /// + 显式 `explicit` 覆盖，不偷带宿主秘密 / 平台敏感变量。
+    ///
+    /// `ambient` 是需要继承的宿主变量（生产传 `std::env::var` 的结果，测试可直接
+    /// 注入而无需修改进程级环境变量——并行测试彼此隔离）。
+    pub fn compute_child_env(
+        ambient: &std::collections::BTreeMap<String, String>,
         explicit: &std::collections::BTreeMap<String, String>,
         allow_env_keys: Option<&std::collections::BTreeSet<String>>,
-    ) {
-        cmd.env_clear();
-        for key in [
+    ) -> std::collections::BTreeMap<String, String> {
+        const AMBIENT_ALLOW: [&str; 11] = [
             "PATH",
             "HOME",
             "TMPDIR",
@@ -254,12 +257,14 @@ impl LocalProcessSandbox {
             "RUSTUP_HOME",
             "CARGO_HOME",
             "RUSTUP_TOOLCHAIN",
-        ] {
+        ];
+        let mut out = std::collections::BTreeMap::new();
+        for key in AMBIENT_ALLOW {
             if is_sensitive_env_key(key) || is_platform_host_secret_env(key) {
                 continue;
             }
-            if let Ok(v) = std::env::var(key) {
-                cmd.env(key, v);
+            if let Some(v) = ambient.get(key) {
+                out.insert(key.to_string(), v.clone());
             }
         }
         for (k, v) in explicit {
@@ -271,6 +276,20 @@ impl LocalProcessSandbox {
                     continue;
                 }
             }
+            out.insert(k.clone(), v.clone());
+        }
+        out
+    }
+
+    /// 供本地运行子进程复用的环境构造：最小 ambient 白名单 + 显式 env（不偷带宿主秘密）。
+    pub(crate) fn apply_clean_env(
+        cmd: &mut Command,
+        explicit: &std::collections::BTreeMap<String, String>,
+        allow_env_keys: Option<&std::collections::BTreeSet<String>>,
+    ) {
+        let ambient: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        cmd.env_clear();
+        for (k, v) in Self::compute_child_env(&ambient, explicit, allow_env_keys) {
             cmd.env(k, v);
         }
     }

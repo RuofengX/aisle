@@ -56,24 +56,16 @@ pub enum RuntimeTransport {
     Socket(PathBuf),
 }
 
-fn management_socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var(RUNTIME_SOCKET_ENV) {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let candidate = PathBuf::from(dir).join("aisle/aisled.sock");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    PathBuf::from(DEFAULT_MANAGEMENT_SOCKET)
-}
-
-/// 按 PRD 规则发现本机运行时通道：优先 `AISLE_RUNTIME_FD`，否则回退用户管理 socket。
-pub fn discover_runtime_transport() -> Result<RuntimeTransport> {
-    if let Ok(raw) = std::env::var(RUNTIME_FD_ENV) {
+/// 纯函数版本的运行时通道判定（便于测试注入，不依赖进程级环境变量）。
+///
+/// `runtime_fd` 对应 `AISLE_RUNTIME_FD`，`socket_path` 对应 `AISLE_RUNTIME_SOCKET`。
+/// 优先级：非空合法 fd > 非空 socket 路径 > 管理 socket 默认路径。
+pub fn resolve_runtime_transport(
+    runtime_fd: Option<&str>,
+    socket_path: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+) -> Result<RuntimeTransport> {
+    if let Some(raw) = runtime_fd {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let fd: RawFd = trimmed.parse().map_err(|_| {
@@ -89,7 +81,28 @@ pub fn discover_runtime_transport() -> Result<RuntimeTransport> {
             return Ok(RuntimeTransport::ConnectedFd(fd));
         }
     }
-    Ok(RuntimeTransport::Socket(management_socket_path()))
+    if let Some(p) = socket_path {
+        if !p.is_empty() {
+            return Ok(RuntimeTransport::Socket(PathBuf::from(p)));
+        }
+    }
+    if let Some(dir) = xdg_runtime_dir {
+        let candidate = PathBuf::from(dir).join("aisle/aisled.sock");
+        if candidate.exists() {
+            return Ok(RuntimeTransport::Socket(candidate));
+        }
+    }
+    Ok(RuntimeTransport::Socket(PathBuf::from(
+        DEFAULT_MANAGEMENT_SOCKET,
+    )))
+}
+
+/// 按 PRD 规则发现本机运行时通道：优先 `AISLE_RUNTIME_FD`，否则回退用户管理 socket。
+pub fn discover_runtime_transport() -> Result<RuntimeTransport> {
+    let fd = std::env::var(RUNTIME_FD_ENV).ok();
+    let sock = std::env::var(RUNTIME_SOCKET_ENV).ok();
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    resolve_runtime_transport(fd.as_deref(), sock.as_deref(), xdg.as_deref())
 }
 
 /// 应用实例当前的短时能力令牌缓存。
