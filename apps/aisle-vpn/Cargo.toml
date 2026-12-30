@@ -1,0 +1,27 @@
+[package]
+name = "aisle-vpn"
+version = "0.1.0"
+edition = "2021"
+
+# 独立 aisle app：不属于核心 workspace 成员，经 `aisle app publish` 分发与沙箱构建。
+[workspace]
+
+[[bin]]
+name = "aisle-vpn"
+path = "src/main.rs"
+
+[lib]
+name = "aisle_vpn"
+path = "src/lib.rs"
+
+[dependencies]
+aisle-sdk = { path = "../../crates/aisle-sdk" }
+axum = "0.8"
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util", "process"] }
+tun-rs = { version = "2", features = ["async"] }
+
+[dev-dependencies]
+libc = "0.2"
