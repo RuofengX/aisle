@@ -6,7 +6,7 @@ mod support;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aisle_sdk::app::{RUNTIME_FD_ENV, RUNTIME_SOCKET_ENV, discover_runtime_transport};
 use aisle_sdk::proto::aisle::db::v1::db_service_server::DbServiceServer;
@@ -41,6 +41,36 @@ async fn serve_on_connected_stream(runtime: MockRuntime) -> tokio::task::JoinHan
 
 use std::sync::atomic::AtomicI32;
 static CLIENT_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// 在 `drop(ctx)` 等待 tonic 后台连接任务释放接管的 fd 后，判断原 fd
+/// 是否已经关闭。用 `(st_dev, st_ino)` 而不是只看 `fcntl(F_GETFD)`：并行测试
+/// 可能复用同一个 fd 编号，此时编号虽“打开”但已指向另一个对象（不是泄漏）。
+async fn wait_fd_released(fd: i32, expected: (u64, u64), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(fd, &mut st) };
+        if rc != 0 {
+            return true; // EBADF：fd 已关闭
+        }
+        if st.st_dev != expected.0 || st.st_ino != expected.1 {
+            return true; // 编号被别的对象复用，原来的 socket 已关闭
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        // 必须 async 让出执行权：`#[tokio::test]` 默认单线程运行时，阻塞会饿死
+        // tonic 后台连接任务，导致 fd 永远不被关闭。
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn fd_identity(fd: i32) -> (u64, u64) {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    assert_eq!(rc, 0, "fstat on dup'd fd must succeed");
+    (st.st_dev, st.st_ino)
+}
 thread_local! {
     static SERVER_FD: () = ();
 }
@@ -57,6 +87,7 @@ async fn runtime_fd_ownership_and_real_grpc_registration() {
         fd_is_open(client_fd),
         "dup'd fd must be open before connect"
     );
+    let original = fd_identity(client_fd);
     let ctx = AppContext::connect_with(
         RuntimeTransport::ConnectedFd(client_fd),
         "instance-fd",
@@ -85,10 +116,10 @@ async fn runtime_fd_ownership_and_real_grpc_registration() {
     assert!(!ctx.cancel_auto_renew().await);
 
     // 释放 AppContext 后接管的 fd 必须被关闭（无泄漏、无二次关闭 panic）。
+    // 关闭发生在 tonic 后台连接任务回收流时，给繁忙机器留出充足窗口。
     drop(ctx);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
-        !fd_is_open(client_fd),
+        wait_fd_released(client_fd, original, Duration::from_secs(5)).await,
         "SDK must close the adopted runtime fd"
     );
     handle.abort();
