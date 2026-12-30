@@ -4,28 +4,11 @@
 经 `aisle app publish` 由各节点 `aisled` 托管。核心通过 `aisle.net.v1.NetService`
 提供通用 L3 能力（`NetInfo` / `Tunnel` 双向 IPv6 包流），`net:l3` 需本机主人显式审批。
 
-## 两种模式
+## 形态：单一的三层 TUN
 
-| 模式 | `VPN_MODE` | 特权 | 状态 |
-| --- | --- | --- | --- |
-| proxy（默认） | `proxy` | 无（普通 Landlock 沙箱） | 完整实现：SOCKS5（RFC 1928，`CONNECT` + IPv6 目标）经核心 `NetService.OpenStream` 跨节点字节流透传 |
-| tun | `tun` | `CAP_NET_ADMIN` + 本机批准 `tun` profile | 完整实现：TUN ↔ `NetService.Tunnel` 包转发 + 可选前缀路由 |
-
-### proxy 模式（默认、零特权）
-
-- 监听回环端口（`VPN_PROXY_PORT`，默认 1080）的 SOCKS5 代理；只支持 `CONNECT`，
-  目标只接受**虚拟前缀内**的 IPv6（前缀外 → `0x02`，IPv4/域名 → `0x08`）。
-- 对前缀内的 `CONNECT`，app 调 `ctx.net().open_stream(target_ipv6, port)`（核心
-  `aisle.net.v1.NetService.OpenStream`）建立到目标成员的跨节点字节流（多跳走 Babel
-  路由），再做双向透传并正确传播半关闭。**不在 app 侧做用户态 TCP 栈**（设计稿 §2
-  非目标）。
-- 只有**真正建流成功**才回 SOCKS5 `0x00`；失败按原因回明确错误码：
-  `PermissionDenied`/`Unauthenticated` → `0x02`，其他 → `0x01`（目标节点按自己的
-  `vpn_allowed_tcp_ports` 白名单只向回环 `127.0.0.1:<port>` 拨号，端口不在白名单
-  会被目标节点拒）。
-- `/_/ready` 200 的条件：隧道已建立 + 收到 `net_info` + Magic DNS 已绑定（若启用）。
-
-### tun 模式
+`aisle-vpn` 只有一种运行形态：**三层 TUN**。它把 `/dev/net/tun`（`aisle0`）与核心的
+通用 L3 包隧道 `NetService.Tunnel` 接通，让未改代码的传统 IPv6 程序经虚拟 IPv6
+与其它成员节点互通。本 app 不提供 SOCKS 代理、也不做用户态 TCP 栈。
 
 - 仅在 `NetInfo.tun_mode_approved == true`（节点 `config.json`：`approve_tun_profile: true`
   且 `approved_tun_apps` 包含 `aisle-vpn` 或 `vpn`）时尝试打开 `/dev/net/tun`；未批准保持
@@ -119,9 +102,7 @@ TCP 用 2 字节大端长度前缀，单连接可串行发多条查询（10s 上
 
 | 变量 | 缺省 | 说明 |
 | --- | --- | --- |
-| `VPN_MODE` | `proxy` | `proxy` 或 `tun` |
 | `PORT` | `8080` | HTTP 控制/健康服务，仅绑定 `127.0.0.1` |
-| `VPN_PROXY_PORT` | `1080` | proxy 模式 SOCKS5 回环端口（对应 `AISLE_EXTRA_BIND_PORTS`） |
 | `VPN_TUN_NAME` | `aisle0` | TUN 设备名 |
 | `VPN_ADD_PREFIX_ROUTE` | `false` | `true` 时添加/删除 `<prefix>::/64 dev aisle0` |
 | `VPN_DNS_ENABLED` | `true` | 是否启动内置 Magic DNS 应答器（`false` 后不影响 `/_/ready`） |
@@ -139,12 +120,11 @@ TCP 用 2 字节大端长度前缀，单连接可串行发多条查询（10s 上
 ## HTTP 端点（仅 `127.0.0.1:PORT`）
 
 - `GET /_/health`：永远 200（进程活着）。
-- `GET /_/ready`：200 仅当隧道已建立且（proxy：流接口可用；tun：设备已配置）
-  且（启用 DNS 时已绑定）；否则 503，body 写明原因（`tun_mode_not_approved`、
-  `tun_device_open_denied: <err>`、`tunnel_not_ready: <detail>`、
-  `dns_bind_failed: <err>`）。
-- `GET /status`：JSON 统计（模式、虚拟 IPv6、前缀、成员数、收发包/丢弃计数、TUN 状态、
-  是否添加了前缀路由、SOCKS5 端口绑定状态、Magic DNS 状态与记录）。
+- `GET /_/ready`：200 仅当 TUN 设备已配置且隧道已建立且（启用 DNS 时已绑定）；
+  否则 503，body 写明原因（`tun_mode_not_approved`、`tun_device_open_denied: <err>`、
+  `tun_device_not_ready`、`tunnel_not_ready: <detail>`、`dns_bind_failed: <err>`）。
+- `GET /status`：JSON 统计（虚拟 IPv6、前缀、成员数、收发包/丢弃计数、TUN 状态、
+  是否添加了前缀路由、Magic DNS 状态与记录）。
 - `GET /dns/records`：`[{name, fqdn, ipv6, endpoint_id_hex}]`。
 
 ## 权限
@@ -160,16 +140,14 @@ TCP 用 2 字节大端长度前缀，单连接可串行发多条查询（10s 上
   `aisled` 启动器注入，或默认空 app_id + `vpn`）；被拒时每秒尝试 `renew_token()`，批准后无需重启即生效。
 - 节点 `config.json` 还可配置 `vpn_allowed_tcp_ports` / `vpn_allowed_udp_ports` /
   `vpn_allow_icmpv6`（核心逐跳策略）与 `virtual_prefix`（由 `aisle dev up` 写入）。
-- `proxy` 模式下，`OpenStream` 的目标节点按自己的 `vpn_allowed_tcp_ports` 白名单校验，
-  只向**回环** `127.0.0.1:<port>` 拨号（防止 SSRF）；端口不在白名单会被目标节点拒。
+- 端口白名单在每跳发送/送达两端都校验（`vpn_allowed_tcp_ports` 等节点配置，与
+  app 侧 `VPN_ALLOWED_TCP_PORTS` 纵深防御）。
 
 ## 发布
 
 ```bash
-# TUN 模式（需先在节点 config.json 配置 approve_tun_profile/approved_tun_apps）
+# 需先在节点 config.json 配置 approve_tun_profile / approved_tun_apps
 aisle app publish -f apps/aisle-vpn/compose.yaml --key <sk> --no-vendor --no-tui --plain
-# proxy 模式
-aisle app publish -f apps/aisle-vpn/compose.proxy.yaml --key <sk> --no-vendor --no-tui --plain
 ```
 
 本目录是独立 crate（`[workspace]`），本地验证：
@@ -182,13 +160,3 @@ cargo test
 
 > 顶层 `name: aisle-vpn` 是标准 Compose 字段；现 `ComposeFile::parse` 已接受并存入
 > `ComposeFile.name`（`aisle app publish` 走 `aisle-cli` 的 `parse_compose` 也会把它作为 `app_id`）。
-
-## 后续（核心侧）
-
-proxy 模式已依赖核心新增的跨节点字节流接口：
-- proto：`aisle.net.v1.NetService.OpenStream(bidi NetStreamFrame)`
-- SDK：`ctx.net().open_stream(target_virtual_ipv6, port) -> NetStream`（`send`/`recv`/
-  `shutdown_write`/`into_split`）
-- 节点：`NetServiceImpl::OpenStream` 按虚拟 IPv6 反查成员 → `connect_tunneled` 携带
-  目标端口（`RelayHeader.parameters`）→ 目标节点 `LoopbackTcpDialer` 按白名单只向回环
-  拨号；流中每 500ms 检查**本次调用所用令牌**是否被吊销/过期，命中即断流。

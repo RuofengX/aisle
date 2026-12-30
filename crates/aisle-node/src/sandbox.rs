@@ -32,7 +32,7 @@
 
 use std::path::PathBuf;
 
-/// 命名沙箱 profile（`docs/prd/vpn-app.md` §5 模式 B）。
+/// 命名沙箱 profile（`docs/prd/vpn-app.md` §5）。
 ///
 /// - [`SandboxProfile::Standard`]：默认行为，完全不变（清空 capability + 设
 ///   `no_new_privs` + Landlock 文件与 TCP 限制，fail-closed）。

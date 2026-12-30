@@ -125,13 +125,13 @@ async fn http_ok(client: &reqwest::Client, port: u16, path: &str) -> bool {
 
 /// 环境变量名：额外允许绑定（listen）的回环 TCP 端口列表（`,` 分隔）。
 ///
-/// 代理模式（如 `aisle-vpn` 的 SOCKS5 端口 1080）需要在 `PORT` 之外再绑一个
-/// 端口；`aisle-publish` 的 `InstanceLaunchSpec` 只有 `port` 字段，因此在
+/// 需要在 `PORT` 之外再绑一个端口（如 `aisle-vpn` 的 Magic DNS 5354）；
+/// `aisle-publish` 的 `InstanceLaunchSpec` 只有 `port` 字段，因此在
 /// `aisle-node` 侧通过环境变量声明、由启动器解析进 Landlock
 /// `allow_tcp_bind_ports`（不改动 `aisle-publish`）。
 pub const EXTRA_BIND_PORTS_ENV: &str = "AISLE_EXTRA_BIND_PORTS";
 
-/// 解析 `AISLE_EXTRA_BIND_PORTS`（`1080,5353`）。非法项忽略，上限 16 个。
+/// 解析 `AISLE_EXTRA_BIND_PORTS`（`5354,5353`）。非法项忽略，上限 16 个。
 pub fn parse_extra_bind_ports(raw: Option<&str>) -> Vec<u16> {
     let Some(raw) = raw else { return Vec::new() };
     let mut out = Vec::new();

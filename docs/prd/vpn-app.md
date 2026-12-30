@@ -36,7 +36,7 @@ aisle 只有两层交付物：
 - 成员节点上任意未改代码的传统 IPv6 程序，能与其它成员节点的程序用虚拟 IPv6 互通（ping/TCP/UDP 均走同一套转发）。
 - 复用核心已有能力：`aisle_net::routing::{VirtualAddrConfig, forward_ipv6_to, PacketAction, SourcePolicy, build_ipv6_packet}`、`BabelRouteTable` / `resolve_target`、`aisle/net/1`（`NetTunnel.Relay` 与 `Babel`）、成员租约与吊销、实例沙箱与能力令牌。
 - 多跳拓扑（A—B—C，A 不直连 C）上自动经 B 转发；TTL 逐跳递减；源地址伪造丢弃；成员吊销即路由失效。
-- 无特权也能跑：默认提供**回环 SOCKS5 代理模式**（不碰 TUN，不需要任何 Linux capability）；TUN 模式需本机主人显式批准。
+- 单一形态：三层 TUN（需本机主人显式批准）；不提供 SOCKS 代理模式、不做用户态 TCP 栈。
 
 ### 非目标
 - 不做全局出口/VPN 网关、不接管默认路由、不改 iptables/nftables、不做 DNS 劫持或全局分流；不做公网匿名化。
@@ -74,14 +74,9 @@ aisle 只有两层交付物：
 - 每实例入站队列有界（如 64 包）：满则丢弃最新包并计数，绝不阻塞 Raft/其它 RPC。
 - 每实例出站包速率受限于令牌桶（如 5000 包/秒，可配）；超限丢包计数，`/_/health` 暴露计数器。
 
-## 5 两种运行模式（app 侧）
+## 5 运行形态（app 侧）：只有三层 TUN
 
-### 模式 A：`proxy`（默认，无任何特权）
-- `aisle-vpn` 在分配给它的回环端口上提供 **SOCKS5（RFC 1928，CONNECT，IPv6 地址类型）**，供本机传统程序作为代理使用（如 `curl --socks5`、浏览器代理设置）。
-- 该模式不创建 TUN、不需 `CAP_NET_ADMIN`、不改路由表；完全运行在普通 `aisled` 沙箱内（Landlock 仅允许绑定分配的 `PORT` 与连本机 `AISLE_RUNTIME_FD`）。
-- 数据路径：SOCKS5 连接目标虚拟 IPv6:port → app 经核心 `NetService` 流式隧道（或 `ctx.net().open_stream`）到目标节点，由目标节点的 `aisle-vpn` 按本地策略拨号目标地址（只允许成员节点上的目标，且目的地址只能是对应节点自己的虚拟 IPv6 或其显式授权代理前缀）。
-
-### 模式 B：`tun`（需本机主人显式批准）
+`aisle-vpn` 不提供 SOCKS 代理（也不做用户态 TCP 栈）；只有下面这一种形态，需本机主人显式批准：
 - `aisle-vpn` 打开 `/dev/net/tun`，创建名为 `aisle0` 的 TUN 设备并配置虚拟 IPv6 /64 前缀地址，读写原始 IPv6 包。
 - **路由边界**：`aisled` 与 `aisle-vpn` 都**绝不改默认路由**。为让传统程序按虚拟 IPv6 找到 TUN，管理员可手工执行一条仅限网络前缀的路由命令（如 `ip -6 route add fd00:xxxx::/64 dev aisle0`）；可配置 `x-aisle.net.add_prefix_route: true` 让 app 在启动时自行添加、退出时删除这一条前缀路由（需要 `CAP_NET_ADMIN`）。测试断言默认路由/网关前后不变，路由表唯一变化是这一条前缀路由（若启用）。
 - **特权模型（明确而诚实）**：`aisle0` 需要 `CAP_NET_ADMIN`。普通 `aisled` 启动的应用沙箱会清空 capability 并设 `no_new_privs`，因此 `tun` 模式使用单独命名的**本机主人显式批准 profile** `tun`：
@@ -123,7 +118,7 @@ service NetService {
   - 启动时创建 `BabelNetNode`（`BabelRouteTable` + `VirtualAddrConfig` + `Membership`）、把 `RelayProtocol` 与 Babel 链接 driver 挂到主 Router 的 `alpn::NET` 上（当前 daemon 尚未挂 `alpn::NET`，这是前提项）。
   - 成员连接维护：对每个在线成员建立到其 `aisle/net/1` 的连接用于路由交换与 IP 包流；吊销时 `Membership` 驱动清理。
   - 入站分派：收到的 IPv6 包按 §4.2 转发（`forward_ipv6_to`）；`DeliverLocal` 投递给本地隧道流（按本节点 `aisle-vpn` 实例）；`Forward` 走下一跳。
-- 可选扩展（非本阶段必须）：`ctx.net().open_stream(target_endpoint_id, port)` 让 app 直接经多跳字节隧道的 TCP 连接目标（复用 `relay::connect_tunneled`），用于代理模式简化与其它 L3-less app。
+- 可选扩展（非本阶段必须）：`ctx.net().open_stream(target_virtual_ipv6, port)` 让 app 直接经多跳字节隧道连 TCP（复用 `relay::connect_tunneled`），供其它 L3-less app 使用；`aisle-vpn` 自身不用它。
 
 ### 6.2 其他核心改动
 | 位置 | 改动 | 为什么必须 |
@@ -133,7 +128,7 @@ service NetService {
 | `aisle-node` | daemon 挂 `alpn::NET`（Relay + Babel）；`NetService` 进 `service.sock`；能力令牌校验 `net:l3`；入站队列/限流/计数器；`virtual_prefix` 配置 | 核心提供通用 L3 能力 |
 | `aisle-publish` | `Capabilities` 加 `net: Vec<String>`；`x-aisle.net`（`mode`、`allowed_tcp_ports`、`add_prefix_route`）解析；`requires_capability_approval` 把 `net:` 列为需本机主人显式审批 | 权限与配置声明 |
 | `aisle-node` 沙箱 | 命名 profile `tun`：保留 `CAP_NET_ADMIN`（管理员 `setcap` 授权）、允许 `/dev/net/tun` rw，Landlock 其它限制不变；默认仍 fail-closed；批准开关在节点配置与本机审批记录中 | TUN 模式需要 |
-| `aisle-node` 启动器 | 允许 `compose` 的 `ports` 声明额外回环绑定端口（例如代理模式 1080），沙箱 `allow_tcp_bind_ports` 含 `spec.port` + 声明端口 | 代理模式监听 SOCKS5 |
+| `aisle-node` 启动器 | 允许 `compose` 的 `ports` 声明额外回环绑定端口（例如 Magic DNS 5354），沙箱 `allow_tcp_bind_ports` 含 `spec.port` + 声明端口 | Magic DNS 监听 |
 | `aisle-sdk` | 新增 `NetClient`：`net_info()`、`tunnel()` 流封装、可选 `open_stream`；在 `AppContext` 暴露 `ctx.net()` | app 使用的 SDK 入口 |
 | `aisle-cli` | `aisle app status aisle-vpn` 显示 Ready/TUN 模式/包计数；`aisle status` 显示本节点虚拟 IPv6 与前缀；`aisle dev up` 为 3 节点生成同一前缀 | 可观测性 |
 
@@ -154,9 +149,7 @@ services:
   vpn:
     command: ["./aisle-vpn"]
     environment:
-      VPN_MODE: "tun"            # 或 "proxy"
-    ports:
-      - "1080:1080"               # 仅 proxy 模式使用
+      VPN_DNS_LISTEN: "127.0.0.1:5354"
     deploy:
       replicas: 3                # 每节点 1 个实例；由 desired_sync 放置
     x-aisle:
@@ -172,15 +165,15 @@ services:
         min-scale: 1
         max-scale: 1
 ```
-- 每节点只跑 1 个 `aisle-vpn` 实例（放置模型与现有 `replicas` 按节点 1 副本一致）；app 的 OpenFaaS 健康契约照常：`/_/health` 永远 200、`/_/ready` 只有在 TUN/代理就绪且至少有一条 `net:l3` 隧道时 200，否则 503 并给出原因（`aisled` 保留旧 Revision）。
+- 每节点只跑 1 个 `aisle-vpn` 实例（放置模型与现有 `replicas` 按节点 1 副本一致）；app 的 OpenFaaS 健康契约照常：`/_/health` 永远 200、`/_/ready` 只有在 TUN 设备就绪且至少有一条 `net:l3` 隧道时 200，否则 503 并给出原因（`aisled` 保留旧 Revision）。
 - 升级（新 Revision）失败不影响旧实例继续转发；`aisle app down aisle-vpn` 跨节点同步停掉全部实例并关闭 TUN 设备、删除前缀路由（若启用）。
 - 吊销成员：成员表/路由表更新后其虚拟地址不再可路由；既有 `aisle/net/1` 连接被 `EndpointHooks` 主动关闭。
 
 ## 9 用户可观测与 CLI
 
-- `aisle app status aisle-vpn`：Ready、模式（proxy/tun）、本节点虚拟 IPv6、活跃隧道、收发包/丢弃计数。
+- `aisle app status aisle-vpn`：Ready、本节点虚拟 IPv6、活跃隧道、收发包/丢弃计数。
 - `aisle app logs aisle-vpn`：启动日志、TUN 权限被拒原因、策略拒绝计数（不打印包内容）。
-- `aisle status`：本节点虚拟 IPv6 与网络前缀，供用户配置 `ping6` / SOCKS5。
+- `aisle status`：本节点虚拟 IPv6 与网络前缀，供用户配置 `ping6` / 前缀路由。
 - app HTTP 端点（可选）：`/status` 返回 JSON 统计（只绑定分配端口，需实例令牌；对外暴露由 ingress 路由决定）。
 
 ## 9.5 Magic DNS：用设备名解析虚拟 IPv6
@@ -200,20 +193,19 @@ services:
 1. **P1 核心契约**：`aisle-proto` 新增 `aisle.net.v1.NetService`；`aisle-net` `net.proto` 加 `Packet` stream 与反向地址查询/端口策略回调；`aisle-net` 单测覆盖逐跳 `Packet` 转发（TTL、源防伪、端口白名单、环）。
 2. **P2 核心宿主**：`aisle-node` daemon 挂 `alpn::NET`（`RelayProtocol` + Babel 链接）、`NetService` 进 `service.sock`、能力令牌 `net:l3` 双端校验、有界队列/限流/计数器；`virtual_prefix` 配置与 `aisle dev up` 生成。
 3. **P3 权限与沙箱**：`Capabilities.net`、`x-aisle.net` 解析、`requires_capability_approval` 加 `net:`；`tun` 沙箱 profile 与管理员 `setcap` 说明、额外端口绑定白名单；审批与吊销测试。
-4. **P4 SDK 与 app**：`aisle-sdk` `NetClient`/`ctx.net()`；`apps/aisle-vpn` 实现 `proxy` 模式（SOCKS5）与 `tun` 模式（`tun-rs`）、`COMPOSE`/健康端点/统计。
+4. **P4 SDK 与 app**：`aisle-sdk` `NetClient`/`ctx.net()`；`apps/aisle-vpn` 实现三层 TUN（`tun-rs`）、`COMPOSE`/健康端点/统计。
 5. **P5 CLI 与验收**：`aisle status`/`app status` 增加字段；Linux 用 `unshare -Urn` 建 3 个 netns 跑跨节点 ping6/TCP 互通（A—B—C 链式）、TTL、防伪、吊销、非成员拒绝、默认路由不变、`/dev/net/tun` 无权限时 `/_/ready` 503 的失败测试。
 
 ## 11 验收测试
 
-1. **无特权代理模式**：无任何 capability 的 `aisle-vpn` 在 3 个真实 `aisled` 上 Ready；通过 A 的 SOCKS5 访问 C 的虚拟 IPv6 上的 TCP 服务成功（A 与 C 无直连，经 B 转发）。
-2. **TUN 模式**：管理员 `setcap cap_net_admin+ep` 与节点批准后，A 的 `ping6 <C 虚拟 IPv6>` 通；`ip -6 route show default` 与运行前完全一致，路由表只多一条前缀路由（若 `add_prefix_route` 启用）。
-3. **未批准 fail-closed**：未获本机批准/无 `CAP_NET_ADMIN` 时 app 的 `/_/ready` 返回 503 且原因明确，不静默降级；`aisle app status` 显示失败原因，旧 Revision（若有）继续服务。
-4. **源防伪与 TTL**：构造 `src != 邻居虚拟 IPv6` 的包被 `DropSpoofedSource` 计数；环上包在 `hop_limit` 归零后停止；目的不在前缀/成员集时丢弃。
-5. **端口白名单**：允许列表外的 TCP 端口在发送与接收侧都被拒并计数；白名单内端口互通。
-6. **权限与吊销**：无 `net:l3` 令牌打开 `Tunnel` 返回 `PermissionDenied`；本机未批准 `net:l3` 时实例令牌不含该 right，续签仍不授予、批准后 `RenewToken` 才含；吊销后既有隧道流被关闭、包不再路由。
-7. **发布与跨节点**：`aisle app publish -f apps/aisle-vpn/compose.yaml` 在 3 节点各自 Ready；`aisle app down aisle-vpn` 三节点停止且 TUN 设备/路由清理干净；升级坏版本时旧版本继续转发。
-8. **非成员**：无有效成员令牌的节点连接 `aisle/net/1` 被 `EndpointHooks` 拒绝；伪造的 `aisle/net/1` 帧被拒绝。
-9. **Magic DNS**：成员设备名经规范化/去重后 `dig @127.0.0.1 -p 5353 <name>.aisle AAAA` 返回该成员虚拟 IPv6；裸名与带域后缀、大小写与尾点等价；`A` 返回 NOERROR/NODATA；未知名 `NXDOMAIN`；重名按 endpoint hex 字典序确定性分配 `-2`；反向 `ip6.arpa` PTR 可查；UDP 与 TCP 均可用；不修改系统 DNS 配置。
+1. **三层 TUN**：管理员 `setcap cap_net_admin+ep` 与节点批准后，A 的 `ping6 <C 虚拟 IPv6>` 通（A 与 C 无直连时经 B 转发）；`ip -6 route show default` 与运行前完全一致，路由表只多一条前缀路由（若 `add_prefix_route` 启用）。
+2. **未批准 fail-closed**：未获本机批准/无 `CAP_NET_ADMIN` 时 app 的 `/_/ready` 返回 503 且原因明确，不静默降级；`aisle app status` 显示失败原因，旧 Revision（若有）继续服务。
+3. **源防伪与 TTL**：构造 `src != 邻居虚拟 IPv6` 的包被 `DropSpoofedSource` 计数；环上包在 `hop_limit` 归零后停止；目的不在前缀/成员集时丢弃。
+4. **端口白名单**：允许列表外的 TCP 端口在发送与接收侧都被拒并计数；白名单内端口互通。
+5. **权限与吊销**：无 `net:l3` 令牌打开 `Tunnel` 返回 `PermissionDenied`；本机未批准 `net:l3` 时实例令牌不含该 right，续签仍不授予、批准后 `RenewToken` 才含；吊销后既有隧道流被关闭、包不再路由。
+6. **发布与跨节点**：`aisle app publish -f apps/aisle-vpn/compose.yaml` 在 3 节点各自 Ready；`aisle app down aisle-vpn` 三节点停止且 TUN 设备/路由清理干净；升级坏版本时旧版本继续转发。
+7. **非成员**：无有效成员令牌的节点连接 `aisle/net/1` 被 `EndpointHooks` 拒绝；伪造的 `aisle/net/1` 帧被拒绝。
+8. **Magic DNS**：成员设备名经规范化/去重后 `dig @127.0.0.1 -p 5353 <name>.aisle AAAA` 返回该成员虚拟 IPv6；裸名与带域后缀、大小写与尾点等价；`A` 返回 NOERROR/NODATA；未知名 `NXDOMAIN`；重名按 endpoint hex 字典序确定性分配 `-2`；反向 `ip6.arpa` PTR 可查；UDP 与 TCP 均可用；不修改系统 DNS 配置。
 
 ## 12 关联决策
 

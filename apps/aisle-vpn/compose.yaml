@@ -1,4 +1,4 @@
-# aisle-vpn（TUN 模式）发布编排。
+# aisle-vpn 发布编排：单一的三层 TUN VPN（不存在代理模式）。
 # 前提：本机主人已在节点 config.json 配置 approve_tun_profile: true 与
 # approved_tun_apps: ["aisle-vpn"]（或服务名 "vpn"），并且 app 二进制经
 # `setcap cap_net_admin+ep` 授权。
@@ -7,14 +7,15 @@ services:
   vpn:
     command: ["./aisle-vpn"]
     environment:
-      VPN_MODE: "tun"
-      # 额外回环绑定端口：SOCKS5 (1080) + Magic DNS TCP (5354)。
-      AISLE_EXTRA_BIND_PORTS: "1080,5354"
+      # 额外回环绑定端口：Magic DNS TCP (5354)。Landlock 只放行这些端口与 PORT；
+      # 缺 DNS 端口会 fail-closed（/_/ready 503 dns_bind_failed）。
+      AISLE_EXTRA_BIND_PORTS: "5354"
       # 申报的 app/服务名（用于核心 `approved_tun_apps` 匹配；建议把 `aisle-vpn`
       # 与 `vpn` 都列入节点的 approved_tun_apps）。
       AISLE_APP_ID: "aisle-vpn"
       AISLE_SERVICE_NAME: "vpn"
-      # Magic DNS（成员设备名 → 虚拟 IPv6），默认开启，只监听回环 127.0.0.1:5353，
+      # Magic DNS（成员设备名 → 虚拟 IPv6）：默认开启，只监听回环。代码默认是 PRD 的
+      # 5353，但很多宿主机 5353/udp 被 mDNS (Avahi) 占着，这里显式用 5354。
       # 不接管系统 DNS；如需改监听端口或关闭，改/删下面两行。
       VPN_DNS_ENABLED: "true"
       VPN_DNS_LISTEN: "127.0.0.1:5354"
@@ -22,8 +23,6 @@ services:
       # 若要让 app 自行添加 `<prefix>::/64 dev aisle0` 并在退出时删除，取消注释；
       # 需 CAP_NET_ADMIN，且绝不修改默认路由。
       # VPN_ADD_PREFIX_ROUTE: "true"
-    ports:
-      - "1080:1080"
     deploy:
       replicas: 1
     x-aisle:
@@ -31,7 +30,6 @@ services:
       capabilities:
         net: ["l3"]
       net:
-        mode: "tun"
         allowed_tcp_ports: [22, 443]
         allowed_udp_ports: []
         allow_icmpv6: true

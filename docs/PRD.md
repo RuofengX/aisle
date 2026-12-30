@@ -66,7 +66,7 @@ aisle 只交付两样东西：**aisle 核心**与**各种 aisle app**。
 
 - **aisle 核心**（`aisled` 及 S1~S7 基础 crate）：只提供所有应用共享的通用底座——组网与加密连接、成员准入、Babel 自动多跳、Raft/SQL、内嵌缓存队列、ACL/能力令牌、发布与沙箱进程监管。**核心不内置任何具体业务功能**；需要新能力时，优先以核心的通用契约暴露给应用，而不是把产品塞进核心。
 - **aisle app**：用 `aisle-sdk` 编写、经 `aisle app publish` 发布的原生 Rust 独立进程；与用户应用同等的进程模型、沙箱与能力令牌。服务目录、软件源仓库等内置网络服务同样是 app。
-- **第一个一等公民 aisle app 是 `aisle-vpn`**（设计稿见 [vpn-app.md](prd/vpn-app.md) 与 [ADR 0009](adr/0009-aisle-vpn-first-aisle-app.md)）：让未改代码的传统 TCP/IP 程序通过虚拟 IPv6 与其它成员节点互通。它有两种模式——默认的回环 SOCKS5 代理（零特权）与需管理员 `setcap` + 本机主人显式批准的 TUN 模式（`CAP_NET_ADMIN`）；核心只提供通用的 `NetService` 隧道与逐跳 IPv6 转发能力，TUN 设备、端口策略、用户态交互全部在 app 里。
+- **第一个一等公民 aisle app 是 `aisle-vpn`**（设计稿见 [vpn-app.md](prd/vpn-app.md) 与 [ADR 0009](adr/0009-aisle-vpn-first-aisle-app.md)）：让未改代码的传统 TCP/IP 程序通过虚拟 IPv6 与其它成员节点互通。它是纯粹的**三层 TUN VPN**（不提供 SOCKS 代理、不做用户态 TCP 栈），需管理员 `setcap cap_net_admin+ep` 与本机主人显式批准（`CAP_NET_ADMIN`）；核心只提供通用的 `NetService` 隧道与逐跳 IPv6 转发能力，TUN 设备、端口策略、用户态交互全部在 app 里。
 
 ## 4 分层架构与模块边界
 

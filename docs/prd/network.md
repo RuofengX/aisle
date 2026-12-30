@@ -103,7 +103,7 @@
 > 实现形态修正（见 [ADR 0009](../adr/0009-aisle-vpn-first-aisle-app.md)）：`aisle-vpn` **不再作为核心 crate**，而是第一个一等公民 **aisle app**（`apps/aisle-vpn/`，经 `aisle app publish` 分发、由 `aisled` 以普通沙箱进程托管）。核心提供通用 L3 能力：`NetService`（`NetInfo`/`Tunnel` 双向流，挂在实例 `service.sock`，受能力令牌 `net:l3` 控制）+ `aisle/net/1` 上的 `Packet` 逐跳流 + 已实现的 `VirtualAddrConfig`/`forward_ipv6_to`/`SourcePolicy`/`BabelRouteTable`。完整设计见 [vpn-app.md](vpn-app.md)。
 
 - 原生微服务与 SDK 默认走 S2 的加密流/多跳投递通道，不需要 TUN 和 root 权限。TUN 只是给传统 TCP/IP 软件互访的可选兼容层。
-- `aisle-vpn` 默认以**无特权的回环 SOCKS5 代理模式**运行；TUN 模式需管理员 `setcap cap_net_admin+ep` 与本机主人显式批准（节点批准的命名沙箱 profile），未批准时 `/_/ready` 返回 503 且原因明确。
+- `aisle-vpn` 是纯粹的**三层 TUN VPN**（不提供 SOCKS 代理或其它代理模式），需管理员 `setcap cap_net_admin+ep` 与本机主人显式批准（节点批准的命名沙箱 profile），未批准时 `/_/ready` 返回 503 且原因明确。
 - 启用 TUN 模式时，`aisle-vpn` app 使用成熟 `tun-rs` crate 创建系统 TUN 网卡，配置 IPv6 虚拟地址 = 网络前缀（64 位）+ `EndpointId` 公钥哈希（后 64 位）。
 - TUN 收到的 IP 包直接交给 S2 的多跳投递逻辑（按目的虚拟 IPv6 查 S2 路由表逐跳发送）；网络包过滤按成员令牌中的 `group` 做目的端口/协议白名单（默认拒绝），仅作粗粒度兜底。
 - **严格非目标：不做系统级流量管理与网络路由接管**：

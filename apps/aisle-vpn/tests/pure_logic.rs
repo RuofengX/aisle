@@ -1,6 +1,6 @@
 //! 纯逻辑单测：不依赖真实 `aisled`/TUN，可在任何环境 `cargo test`。
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 
 use aisle_vpn::ipv6::{
     in_prefix, parse_ipv6_header, parse_prefix_hex, prefix_cidr, prefix_ipv6, validate_full_packet,
@@ -8,14 +8,7 @@ use aisle_vpn::ipv6::{
     NEXT_HEADER_ICMPV6, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
 use aisle_vpn::policy::{parse_port_list, AppPortPolicy};
-use aisle_vpn::ready::{evaluate_ready, parse_mode, DnsStatus, Mode, TunStatus};
-use aisle_vpn::socks5::{
-    decide_connect, error_reply_code, greeting_reply, parse_connect_request, parse_greeting,
-    parse_request_head, reply, select_method, ConnectDecision, SocksError, SocksTarget,
-    ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, METHOD_NO_ACCEPTABLE, METHOD_NO_AUTH,
-    REP_ADDRESS_TYPE_NOT_SUPPORTED, REP_COMMAND_NOT_SUPPORTED, REP_GENERAL_FAILURE,
-    REP_NOT_ALLOWED, REP_SUCCEEDED,
-};
+use aisle_vpn::ready::{evaluate_ready, DnsStatus, TunStatus};
 
 const PREFIX: u64 = 0xfd00_0000_0000_0042;
 
@@ -201,133 +194,7 @@ fn port_policy_enforces_tcp_udp_and_icmpv6() {
     assert!(parse_port_list(None).is_empty());
 }
 
-// ---------------- SOCKS5 握手 ----------------
-
-#[test]
-fn socks5_greeting_selects_no_auth_or_rejects() {
-    assert_eq!(parse_greeting(&[0x05, 0x01, 0x00]).unwrap(), vec![0x00]);
-    assert_eq!(select_method(&[0x02, 0x00]), METHOD_NO_AUTH);
-    assert_eq!(select_method(&[0x02]), METHOD_NO_ACCEPTABLE);
-    assert_eq!(greeting_reply(METHOD_NO_AUTH), [0x05, 0x00]);
-    assert_eq!(greeting_reply(METHOD_NO_ACCEPTABLE), [0x05, 0xff]);
-
-    assert_eq!(parse_greeting(&[0x04, 0x01, 0x00]), Err(SocksError::NotSocks5));
-    assert_eq!(parse_greeting(&[0x05, 0x00]), Err(SocksError::NoAcceptableMethod));
-    assert_eq!(parse_greeting(&[0x05, 0x02, 0x00]), Err(SocksError::Truncated));
-}
-
-#[test]
-fn socks5_connect_request_parses_ipv6_and_rejects_others() {
-    let target = addr(PREFIX, 0x2);
-    let mut req = vec![0x05, 0x01, 0x00, ATYP_IPV6];
-    req.extend_from_slice(&target.octets());
-    req.extend_from_slice(&443u16.to_be_bytes());
-    let (parsed, port, used) = parse_connect_request(&req).unwrap();
-    assert_eq!(parsed, SocksTarget::Ipv6(target));
-    assert_eq!(port, 443);
-    assert_eq!(used, req.len());
-
-    // 端口 0 拒绝。
-    let mut zero = req.clone();
-    let port_off = zero.len() - 2;
-    zero[port_off] = 0;
-    zero[port_off + 1] = 0;
-    assert_eq!(parse_connect_request(&zero), Err(SocksError::InvalidPort));
-
-    // 非 CONNECT 命令（BIND）拒绝。
-    let mut bind = req.clone();
-    bind[1] = 0x02;
-    assert_eq!(parse_request_head(&bind), Err(SocksError::UnsupportedCommand(0x02)));
-
-    // RSV 非 0 拒绝。
-    let mut bad_rsv = req.clone();
-    bad_rsv[2] = 0x01;
-    assert_eq!(parse_request_head(&bad_rsv), Err(SocksError::BadReserved));
-
-    // 未知 ATYP 拒绝。
-    let unknown = vec![0x05, 0x01, 0x00, 0x09];
-    assert_eq!(
-        parse_request_head(&unknown),
-        Err(SocksError::UnsupportedAddressType(0x09))
-    );
-
-    // IPv4 与域名也能解析（用于映射拒绝码）。
-    let v4 = vec![0x05, 0x01, 0x00, ATYP_IPV4, 10, 0, 0, 1, 0, 80];
-    let (t, port, _) = parse_connect_request(&v4).unwrap();
-    assert_eq!(t, SocksTarget::Ipv4(Ipv4Addr::new(10, 0, 0, 1)));
-    assert_eq!(port, 80);
-    let mut dom = vec![0x05, 0x01, 0x00, ATYP_DOMAIN, 11];
-    dom.extend_from_slice(b"example.com");
-    dom.extend_from_slice(&8443u16.to_be_bytes());
-    let (t, port, _) = parse_connect_request(&dom).unwrap();
-    assert_eq!(t, SocksTarget::Domain("example.com".into()));
-    assert_eq!(port, 8443);
-
-    // 回复编码固定 10 字节。
-    assert_eq!(reply(REP_SUCCEEDED), [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-
-    // 协议错误的回复码映射：BIND 命令→0x07，未知 ATYP→0x08，端口 0→0x01，版本错/截断→不回包。
-    assert_eq!(
-        error_reply_code(&SocksError::UnsupportedCommand(0x02)),
-        Some(REP_COMMAND_NOT_SUPPORTED)
-    );
-    assert_eq!(
-        error_reply_code(&SocksError::UnsupportedAddressType(0x09)),
-        Some(REP_ADDRESS_TYPE_NOT_SUPPORTED)
-    );
-    assert_eq!(error_reply_code(&SocksError::InvalidPort), Some(REP_GENERAL_FAILURE));
-    assert_eq!(error_reply_code(&SocksError::BadReserved), Some(REP_GENERAL_FAILURE));
-    assert_eq!(error_reply_code(&SocksError::NotSocks5), None);
-    assert_eq!(error_reply_code(&SocksError::Truncated), None);
-}
-
-#[test]
-fn socks5_connect_decision_is_honest_about_missing_stream_api() {
-    let in_prefix = SocksTarget::Ipv6(addr(PREFIX, 0x2));
-    let out_prefix = SocksTarget::Ipv6(addr(0xfd00_0000_0000_0099, 0x2));
-
-    // 核心无字节流接口：即使目标在前缀内也必须明确失败，不伪装成功。
-    match decide_connect(&in_prefix, PREFIX, false) {
-        ConnectDecision::Rejected { code, reason } => {
-            assert_eq!(code, REP_GENERAL_FAILURE);
-            assert!(reason.contains("proxy_mode_requires_stream_api"), "{reason}");
-        }
-        other => panic!("expected rejection, got {other:?}"),
-    }
-    // 若未来有流接口：前缀内目标接受。
-    assert_eq!(
-        decide_connect(&in_prefix, PREFIX, true),
-        ConnectDecision::Accepted(addr(PREFIX, 0x2))
-    );
-    // 前缀外 IPv6 永远拒绝（0x02 not allowed）。
-    assert_eq!(
-        decide_connect(&out_prefix, PREFIX, true),
-        ConnectDecision::Rejected {
-            code: REP_NOT_ALLOWED,
-            reason: "target_outside_virtual_prefix"
-        }
-    );
-    // IPv4/域名拒绝（0x08 address type not supported）。
-    let v4 = SocksTarget::Ipv4(Ipv4Addr::new(10, 0, 0, 1));
-    assert_eq!(
-        decide_connect(&v4, PREFIX, true),
-        ConnectDecision::Rejected {
-            code: REP_ADDRESS_TYPE_NOT_SUPPORTED,
-            reason: "only_ipv6_virtual_prefix_targets_supported"
-        }
-    );
-}
-
 // ---------------- /_/ready 判定 ----------------
-
-#[test]
-fn vpn_mode_env_parsing_defaults_to_proxy() {
-    assert_eq!(parse_mode(None), Ok(Mode::Proxy));
-    assert_eq!(parse_mode(Some("")), Ok(Mode::Proxy));
-    assert_eq!(parse_mode(Some("proxy")), Ok(Mode::Proxy));
-    assert_eq!(parse_mode(Some(" TUN ")), Ok(Mode::Tun));
-    assert!(parse_mode(Some("warp")).is_err());
-}
 
 #[test]
 fn ready_verdict_fails_closed_with_explicit_reasons() {
@@ -337,63 +204,33 @@ fn ready_verdict_fails_closed_with_explicit_reasons() {
     };
     let dns_off = DnsStatus::Disabled;
 
-    // tun 模式未获本机批准：即使隧道就绪也 503，原因为批准而不是设备。
-    let v = evaluate_ready(Mode::Tun, Ok(()), &TunStatus::NotApproved, false, &dns_off);
+    // 未获本机批准：即使隧道就绪也 503，原因为批准而不是设备。
+    let v = evaluate_ready(Ok(()), &TunStatus::NotApproved, &dns_off);
     assert!(!v.ready);
     assert_eq!(v.status, 503);
     assert!(v.reason.contains("tun_mode_not_approved"), "{}", v.reason);
 
     // 隧道未建立：503 tunnel_not_ready。
-    let v = evaluate_ready(
-        Mode::Tun,
-        Err("net_info_failed: PermissionDenied"),
-        &configured,
-        false,
-        &dns_off,
-    );
+    let v = evaluate_ready(Err("net_info_failed: PermissionDenied"), &configured, &dns_off);
     assert_eq!(v.status, 503);
     assert!(v.body().starts_with("not ready: tunnel_not_ready:"), "{}", v.body());
-    let v = evaluate_ready(
-        Mode::Proxy,
-        Err("tunnel_open_failed"),
-        &TunStatus::Disabled,
-        false,
-        &dns_off,
-    );
-    assert_eq!(v.status, 503);
-    assert!(v.reason.contains("tunnel_open_failed"));
+    assert!(v.reason.contains("net_info_failed"), "{}", v.reason);
 
-    // tun 设备打开失败：503 带 err。
-    let v = evaluate_ready(
-        Mode::Tun,
-        Ok(()),
-        &TunStatus::OpenFailed("EPERM".into()),
-        false,
-        &dns_off,
-    );
+    // 设备打开失败：503 带 err。
+    let v = evaluate_ready(Ok(()), &TunStatus::OpenFailed("EPERM".into()), &dns_off);
     assert_eq!(v.status, 503);
     assert!(v.body().contains("tun_device_open_denied: EPERM"), "{}", v.body());
 
-    // tun 设备就绪 + 隧道就绪（DNS 未启用）→ 200。
-    let v = evaluate_ready(Mode::Tun, Ok(()), &configured, false, &dns_off);
+    // 设备就绪 + 隧道就绪（DNS 未启用）→ 200。
+    let v = evaluate_ready(Ok(()), &configured, &dns_off);
     assert!(v.ready);
     assert_eq!(v.status, 200);
     assert!(v.body().contains("tun_ready device=aisle0"), "{}", v.body());
 
-    // tun 已批准但尚未尝试打开 → 503 device_not_ready（不假装就绪）。
-    let v = evaluate_ready(Mode::Tun, Ok(()), &TunStatus::Disabled, false, &dns_off);
+    // 已批准但尚未尝试打开设备 → 503 device_not_ready（不假装就绪）。
+    let v = evaluate_ready(Ok(()), &TunStatus::Disabled, &dns_off);
     assert_eq!(v.status, 503);
-    assert!(v.reason.contains("tun_device"), "{}", v.reason);
-
-    // proxy 模式：核心缺字节流接口 → 永远 503 并写明原因。
-    let v = evaluate_ready(Mode::Proxy, Ok(()), &TunStatus::Disabled, false, &dns_off);
-    assert_eq!(v.status, 503);
-    assert!(v.reason.contains("proxy_mode_requires_stream_api"), "{}", v.reason);
-
-    // proxy 模式 + 流接口可用（DNS 未启用）→ 200。
-    let v = evaluate_ready(Mode::Proxy, Ok(()), &TunStatus::Disabled, true, &dns_off);
-    assert!(v.ready);
-    assert_eq!(v.status, 200);
+    assert!(v.reason.contains("tun_device_not_ready"), "{}", v.reason);
 }
 
 #[test]
@@ -404,12 +241,12 @@ fn ready_verdict_accounts_for_magic_dns_bind_status() {
     };
     // DNS 已监听：不影响 ready。
     let listening = DnsStatus::Listening("127.0.0.1:5353".into());
-    let v = evaluate_ready(Mode::Tun, Ok(()), &configured, false, &listening);
+    let v = evaluate_ready(Ok(()), &configured, &listening);
     assert!(v.ready);
 
     // 用户显式启用 DNS 但绑定失败：即使 tun 设备与隧道都就绪也要 503，并写明 dns_bind_failed。
     let failed = DnsStatus::BindFailed("bind udp 127.0.0.1:5353 failed: Address in use".into());
-    let v = evaluate_ready(Mode::Tun, Ok(()), &configured, false, &failed);
+    let v = evaluate_ready(Ok(()), &configured, &failed);
     assert!(!v.ready);
     assert_eq!(v.status, 503);
     assert!(v.reason.contains("dns_bind_failed"), "{}", v.reason);
@@ -420,12 +257,12 @@ fn ready_verdict_accounts_for_magic_dns_bind_status() {
     );
 
     // 设备/隧道原因优先于 DNS 原因（先报更早的阶段）。
-    let v = evaluate_ready(Mode::Tun, Ok(()), &TunStatus::NotApproved, false, &failed);
+    let v = evaluate_ready(Ok(()), &TunStatus::NotApproved, &failed);
     assert!(v.reason.contains("tun_mode_not_approved"), "{}", v.reason);
-    let v = evaluate_ready(Mode::Tun, Err("x"), &configured, false, &failed);
+    let v = evaluate_ready(Err("x"), &configured, &failed);
     assert!(v.reason.contains("tunnel_not_ready"), "{}", v.reason);
 
     // DNS 未启用（Disabled）不阻塞 ready。
-    let v = evaluate_ready(Mode::Tun, Ok(()), &configured, false, &DnsStatus::Disabled);
+    let v = evaluate_ready(Ok(()), &configured, &DnsStatus::Disabled);
     assert!(v.ready);
 }

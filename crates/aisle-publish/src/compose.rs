@@ -155,13 +155,10 @@ impl Capabilities {
     }
 }
 
-/// `x-aisle.net`：L3 数据面模式与端口白名单。
+/// `x-aisle.net`：L3 数据面声明（TUN 形态，不存在代理模式）与端口白名单。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetConfig {
-    /// 数据面模式：`proxy`（SOCKS5 代理，默认）或 `tun`（`/dev/net/tun` L3）。
-    #[serde(default)]
-    pub mode: NetMode,
     /// 允许拨号的 TCP 目的端口白名单（空即全拒，默认拒绝）。
     #[serde(default)]
     pub allowed_tcp_ports: Vec<u16>,
@@ -176,17 +173,6 @@ pub struct NetConfig {
     pub add_prefix_route: bool,
 }
 
-/// L3 数据面模式。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NetMode {
-    /// 用户态 SOCKS5 代理，无需任何 capability。
-    #[default]
-    Proxy,
-    /// TUN 设备 L3 转发，需要管理员授权 `CAP_NET_ADMIN`。
-    Tun,
-}
-
 fn default_true() -> bool {
     true
 }
@@ -194,7 +180,6 @@ fn default_true() -> bool {
 impl Default for NetConfig {
     fn default() -> Self {
         Self {
-            mode: NetMode::default(),
             allowed_tcp_ports: Vec::new(),
             allowed_udp_ports: Vec::new(),
             allow_icmpv6: default_true(),

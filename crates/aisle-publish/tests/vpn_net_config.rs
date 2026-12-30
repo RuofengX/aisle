@@ -1,15 +1,11 @@
 //! `x-aisle.capabilities.net` 与 `x-aisle.net`（L3 数据面声明）解析与校验。
 
-use aisle_publish::compose::{Capabilities, ComposeFile, NetConfig, NetMode};
+use aisle_publish::compose::{Capabilities, ComposeFile, NetConfig};
 
 const VPN_COMPOSE: &str = r#"
 services:
   vpn:
     command: ["./aisle-vpn"]
-    environment:
-      VPN_MODE: "tun"
-    ports:
-      - "1080:1080"
     deploy:
       replicas: 3
     x-aisle:
@@ -17,7 +13,6 @@ services:
       capabilities:
         net: ["l3"]
       net:
-        mode: "tun"
         allowed_tcp_ports: [22, 443]
         allowed_udp_ports: []
         allow_icmpv6: true
@@ -37,7 +32,6 @@ fn parses_net_capability_and_net_config() {
     assert_eq!(ext.capabilities.flatten(), vec!["net:l3"]);
 
     let net = ext.net.as_ref().expect("x-aisle.net 应当解析出来");
-    assert_eq!(net.mode, NetMode::Tun);
     assert_eq!(net.allowed_tcp_ports, vec![22, 443]);
     assert!(net.allowed_udp_ports.is_empty());
     assert!(net.allow_icmpv6);
@@ -58,45 +52,45 @@ fn missing_net_config_is_none_and_capabilities_default_empty() {
 }
 
 #[test]
-fn proxy_mode_is_the_default_and_net_config_defaults() {
-    // 显式 proxy。
+fn net_config_defaults_and_roundtrip() {
+    // 只写能力、不写 net：字段全缺省（默认拒绝全部端口，ICMPv6 允许，不加前缀路由）。
     let file = ComposeFile::parse(
-        "services:\n  vpn:\n    x-aisle:\n      source: s\n      net:\n        mode: proxy\n",
+        "services:\n  vpn:\n    x-aisle:\n      source: s\n      net: {}\n",
     )
     .unwrap();
     let net = file.services.get("vpn").unwrap().x_aisle.net.clone().unwrap();
-    assert_eq!(net.mode, NetMode::Proxy);
+    assert_eq!(net, NetConfig::default());
     assert!(net.allowed_tcp_ports.is_empty());
     assert!(net.allowed_udp_ports.is_empty());
     assert!(net.allow_icmpv6, "allow_icmpv6 缺省为 true");
     assert!(!net.add_prefix_route, "add_prefix_route 缺省为 false");
 
-    // 全缺省与写空 mapping 等价。
-    let empty = ComposeFile::parse(
-        "services:\n  vpn:\n    x-aisle:\n      source: s\n      net: {}\n",
+    // 显式写满也只需 TUN 数据面声明（已无 `mode` 字段）。
+    let full = ComposeFile::parse(
+        "services:\n  vpn:\n    x-aisle:\n      source: s\n      net:\n        allowed_tcp_ports: [22]\n        allowed_udp_ports: [53]\n        allow_icmpv6: false\n        add_prefix_route: true\n",
     )
     .unwrap();
-    assert_eq!(
-        empty.services.get("vpn").unwrap().x_aisle.net.as_ref().unwrap(),
-        &NetConfig::default()
-    );
-    assert_eq!(NetConfig::default().mode, NetMode::Proxy);
-    assert_eq!(NetConfig::default(), net);
+    let full_net = full.services.get("vpn").unwrap().x_aisle.net.clone().unwrap();
+    assert_eq!(full_net.allowed_tcp_ports, vec![22]);
+    assert_eq!(full_net.allowed_udp_ports, vec![53]);
+    assert!(!full_net.allow_icmpv6);
+    assert!(full_net.add_prefix_route);
 }
 
 #[test]
-fn net_config_rejects_unknown_fields_and_bad_mode() {
+fn net_config_rejects_unknown_fields_including_removed_mode() {
     let err = ComposeFile::parse(
         "services:\n  vpn:\n    x-aisle:\n      source: s\n      net:\n        bogus: 1\n",
     )
     .unwrap_err();
     assert!(err.to_string().contains("bogus"), "{err}");
 
+    // 已移除的 `mode` 字段（原 SOCKS 代理开关）现在被严格拒绝。
     let err = ComposeFile::parse(
-        "services:\n  vpn:\n    x-aisle:\n      source: s\n      net:\n        mode: warp\n",
+        "services:\n  vpn:\n    x-aisle:\n      source: s\n      net:\n        mode: proxy\n",
     )
     .unwrap_err();
-    assert!(err.to_string().contains("warp"), "{err}");
+    assert!(err.to_string().contains("mode"), "{err}");
 }
 
 #[test]
@@ -124,7 +118,6 @@ fn net_config_validate_rejects_port_zero() {
 
     // 合法配置通过。
     let ok = NetConfig {
-        mode: NetMode::Tun,
         allowed_tcp_ports: vec![22, 443, 65535],
         allowed_udp_ports: vec![53],
         allow_icmpv6: false,

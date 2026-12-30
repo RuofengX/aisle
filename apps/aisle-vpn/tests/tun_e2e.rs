@@ -1,11 +1,11 @@
 //! 真实 TUN 模式端到端（需要 Linux `unshare -Urn` 获得的 `CAP_NET_ADMIN`）：
-//! 3 个真实 `aisled` + 本 app（`VPN_MODE=tun`）在 `unshare -Urn` 里启动：
+//! 3 个真实 `aisled` + 本 app（纯 TUN）在 `unshare -Urn` 里启动：
 //! `tun_mode_approved=true` 前提：节点配置了 `approve_tun_profile: true` 且
 //! `approved_tun_apps: ["aisle-vpn"]`。断言 `/_/ready` 200 且 body 含 `tun_ready`，
 //! TUN 设备确实存在且带了本节点的虚拟 IPv6 `/128`。
 //!
-//! 与 `proxy_socks5_e2e.rs` 一样由 `AISLE_E2E_CLI` / `AISLE_E2E_AISLED` 门控；
-//! 未设置时直接打印 skip。若 `unshare -Urn` 不可用也跳过（并打印原因）。
+//! 由 `AISLE_E2E_CLI` / `AISLE_E2E_AISLED` 门控；未设置时直接打印 skip。
+//! 若 `unshare -Urn` 不可用也跳过（并打印原因）。
 
 use std::fs;
 use std::process::{Command, Stdio};
@@ -105,10 +105,6 @@ fn tun_mode_reaches_ready_inside_user_netns() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let socks_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
     let dns_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -120,7 +116,7 @@ fn tun_mode_reaches_ready_inside_user_netns() {
         format!(
             r#"#!/bin/sh
 ip link set lo up
-AISLE_RUNTIME_SOCKET='{sock}' AISLE_INSTANCE_ID=default AISLE_APP_ID=aisle-vpn AISLE_SERVICE_NAME=vpn PORT={port_http} VPN_MODE=tun VPN_PROXY_PORT={socks_port} \
+AISLE_RUNTIME_SOCKET='{sock}' AISLE_INSTANCE_ID=default AISLE_APP_ID=aisle-vpn AISLE_SERVICE_NAME=vpn PORT={port_http} \
 VPN_DNS_ENABLED=true VPN_DNS_LISTEN=127.0.0.1:{dns_port} '{app}' > {out} 2>&1 &
 APP_PID=$!
 i=0
