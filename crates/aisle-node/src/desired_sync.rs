@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use aisle_proto::admin::v1 as pb;
-use aisle_publish::compose::{ConstraintOp, NodeConstraint};
+use aisle_publish::compose::{ConstraintOp, NodeConstraint, Replicas};
 use aisle_publish::descriptor::ReleaseDescriptor;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -53,7 +53,7 @@ pub struct DesiredRecord {
     pub app_filter: String,
     pub source_bundle_path: String,
     pub bundle_ticket: String,
-    pub replicas: Option<u32>,
+    pub replicas: Option<Replicas>,
     pub constraints: Vec<NodeConstraint>,
     pub traffic_percent: BTreeMap<String, u32>,
     pub origin_endpoint_hex: String,
@@ -112,7 +112,7 @@ pub fn matches_constraints(
 pub fn compute_placement_set(
     local_endpoint_hex: &str,
     origin_endpoint_hex: &str,
-    replicas: Option<u32>,
+    replicas: Option<Replicas>,
     constraints: &[NodeConstraint],
     member_hexes: &[String],
     labels_of: &dyn Fn(&str) -> BTreeMap<String, String>,
@@ -146,7 +146,7 @@ pub fn compute_placement_set(
         return eligible.into_iter().collect();
     };
 
-    let r = (r_requested as usize).min(eligible.len());
+    let r = r_requested.resolve_node_count(eligible.len());
     let mut selected: BTreeSet<String> = eligible.iter().take(r).cloned().collect();
     let origin_eligible = !origin.is_empty() && eligible.contains(&origin);
     if origin_eligible && !selected.contains(&origin) {
@@ -182,11 +182,12 @@ fn parse_constraint_str(raw: &str) -> Option<NodeConstraint> {
     })
 }
 
-/// 从 compose JSON（或 YAML compose_path）提取 `deploy.replicas` 与 `deploy.placement.constraints`。
+/// 从 compose JSON（或 YAML compose_path）提取 `deploy.replicas`（整数或百分比）
+/// 与 `deploy.placement.constraints`。
 pub fn extract_deploy_params(
     compose_json: &[u8],
     compose_path: &str,
-) -> (Option<u32>, Vec<NodeConstraint>) {
+) -> (Option<Replicas>, Vec<NodeConstraint>) {
     let value: Option<serde_json::Value> = if !compose_json.is_empty() {
         serde_json::from_slice(compose_json).ok()
     } else if !compose_path.trim().is_empty() {
@@ -210,10 +211,7 @@ pub fn extract_deploy_params(
         for svc in services.values() {
             let deploy = svc.get("deploy");
             if replicas.is_none() {
-                replicas = deploy
-                    .and_then(|d| d.get("replicas"))
-                    .and_then(|r| r.as_u64())
-                    .and_then(|n| u32::try_from(n).ok());
+                replicas = deploy.and_then(|d| d.get("replicas")).and_then(parse_replicas_json);
             }
             if let Some(arr) = deploy
                 .and_then(|d| d.get("placement"))
@@ -240,6 +238,14 @@ pub fn extract_deploy_params(
         })
         .collect();
     (replicas, constraints)
+}
+
+/// 解析 compose JSON 里的 `deploy.replicas`：整数或 `"N%"` 字符串。
+fn parse_replicas_json(v: &serde_json::Value) -> Option<Replicas> {
+    if let Some(n) = v.as_u64() {
+        return u32::try_from(n).ok().filter(|n| *n >= 1).map(Replicas::Absolute);
+    }
+    v.as_str().and_then(Replicas::parse_percent)
 }
 
 /// 将每个目标节点本地运行的 compose 副本数收敛为 1（集群副本数由放置节点集合表达）。
@@ -847,19 +853,84 @@ mod tests {
 
         // replicas=2：a < b < c 排序，origin=b 不在前 2（其实 b 在前 2）换 origin=d 测试替换最后一名。
         let d = "d".repeat(64);
-        let p2 = compute_placement_set(&d, &d, Some(2), &[], &members, &lookup);
+        let p2 = compute_placement_set(&d, &d, Some(Replicas::Absolute(2)), &[], &members, &lookup);
         assert_eq!(p2.len(), 2);
         assert!(p2.contains(&d), "origin 保留在放置集合内");
         assert!(p2.contains(&a));
         assert!(!p2.contains(&b) && !p2.contains(&c), "origin 替换最后一个候选节点");
 
         // origin=a 本就在前 R 内时不替换。
-        let p3 = compute_placement_set(&a, &a, Some(2), &[], &members, &lookup);
+        let p3 = compute_placement_set(&a, &a, Some(Replicas::Absolute(2)), &[], &members, &lookup);
         assert_eq!(p3, BTreeSet::from([a.clone(), b.clone()]));
 
         // replicas 大于候选数时取 min(R, N)。
-        let p4 = compute_placement_set(&a, &a, Some(10), &[], &members, &lookup);
+        let p4 = compute_placement_set(&a, &a, Some(Replicas::Absolute(10)), &[], &members, &lookup);
         assert_eq!(p4.len(), 3);
+    }
+
+    #[test]
+    fn placement_percent_of_eligible_nodes_and_100_percent_is_every_node() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let d = "d".repeat(64);
+        let members = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+        let empty_labels = labels(&[]);
+        let lookup = |_h: &str| empty_labels.clone();
+
+        // 100% = 每个合格节点都部署（与 origin 无关）。
+        let all = compute_placement_set(&a, &b, Some(Replicas::Percent(100)), &[], &members, &lookup);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all, BTreeSet::from([a.clone(), b.clone(), c.clone(), d.clone()]));
+
+        // 50% of 4 = 2 个节点（ceil(4*50/100)=2），并保留 origin。
+        let half = compute_placement_set(&d, &d, Some(Replicas::Percent(50)), &[], &members, &lookup);
+        assert_eq!(half.len(), 2);
+        assert!(half.contains(&d), "origin 保留在放置集合内");
+
+        // 25% of 3 = ceil(0.75) = 1 个节点。
+        let one = compute_placement_set(&a, &a, Some(Replicas::Percent(25)), &[], &members[..3], &lookup);
+        assert_eq!(one.len(), 1);
+        assert!(one.contains(&a));
+
+        // 非零百分比在候选非空时至少 1 个（1% of 3 → 1）。
+        let min_one = compute_placement_set(&b, &b, Some(Replicas::Percent(1)), &[], &members[..3], &lookup);
+        assert_eq!(min_one.len(), 1);
+        assert!(min_one.contains(&b));
+
+        // 百分比也按 `constraints` 过滤后的候选数计算：只有 2 个满足 role==api，
+        // 100% 就只覆盖这 2 个（不会把不满足约束的算进来）。
+        let mut all_labels = std::collections::HashMap::new();
+        all_labels.insert(a.clone(), labels(&[("role", "api")]));
+        all_labels.insert(b.clone(), labels(&[("role", "api")]));
+        all_labels.insert(c.clone(), labels(&[("role", "web")]));
+        let cs = vec![constraint("role", ConstraintOp::Eq, "api")];
+        let pct = compute_placement_set(
+            &a,
+            &a,
+            Some(Replicas::Percent(100)),
+            &cs,
+            &members[..3],
+            &|h| all_labels.get(h).cloned().unwrap_or_default(),
+        );
+        assert_eq!(pct, BTreeSet::from([a.clone(), b.clone()]));
+
+        // 候选为空（全被约束过滤掉）→ 空集合（包括 100%）。
+        let none = compute_placement_set(&a, &a, Some(Replicas::Percent(100)), &cs, &[], &|_| labels(&[]));
+        assert!(none.is_empty());
+
+        // 换算规则单测：绝对个数与百分比都不能超过候选数。
+        assert_eq!(Replicas::Absolute(10).resolve_node_count(3), 3);
+        assert_eq!(Replicas::Percent(100).resolve_node_count(3), 3);
+        assert_eq!(Replicas::Percent(50).resolve_node_count(3), 2);
+        assert_eq!(Replicas::Percent(50).resolve_node_count(1), 1);
+        assert_eq!(Replicas::Percent(100).resolve_node_count(0), 0);
+        assert_eq!(Replicas::parse_percent("100%"), Some(Replicas::Percent(100)));
+        assert_eq!(Replicas::parse_percent(" 50 % "), Some(Replicas::Percent(50)));
+        assert_eq!(Replicas::parse_percent("0%"), None);
+        assert_eq!(Replicas::parse_percent("101%"), None);
+        assert_eq!(Replicas::parse_percent("50"), None);
+        assert_eq!(Replicas::parse_percent("abc%"), None);
     }
 
     #[test]
@@ -874,18 +945,18 @@ mod tests {
         all.insert(c.clone(), labels(&[]));
 
         let cs = vec![constraint("role", ConstraintOp::Eq, "gpu")];
-        let p = compute_placement_set(&b, &a, Some(2), &cs, &members, &|h| all.get(h).cloned().unwrap_or_default());
+        let p = compute_placement_set(&b, &a, Some(Replicas::Absolute(2)), &cs, &members, &|h| all.get(h).cloned().unwrap_or_default());
         assert_eq!(p, BTreeSet::from([b.clone()]), "只有 b 满足 role==gpu，origin=a 不满足约束不强行加入");
 
         let ne_cs = vec![constraint("role", ConstraintOp::Ne, "gpu")];
-        let p_ne = compute_placement_set(&b, &b, Some(5), &ne_cs, &members, &|h| all.get(h).cloned().unwrap_or_default());
+        let p_ne = compute_placement_set(&b, &b, Some(Replicas::Absolute(5)), &ne_cs, &members, &|h| all.get(h).cloned().unwrap_or_default());
         assert_eq!(p_ne, BTreeSet::from([a.clone(), c.clone()]), "Ne 包含标签缺失的 c 与不等的 a，不含 gpu 的 b");
 
         // origin=b 满足约束但排序在 a 后：replicas=1 时 origin=b 替换 a。
         let cs_b = vec![constraint("zone", ConstraintOp::Eq, "z1")];
         all.insert(a.clone(), labels(&[("zone", "z1")]));
         all.insert(b.clone(), labels(&[("zone", "z1")]));
-        let one = compute_placement_set(&b, &b, Some(1), &cs_b, &members, &|h| all.get(h).cloned().unwrap_or_default());
+        let one = compute_placement_set(&b, &b, Some(Replicas::Absolute(1)), &cs_b, &members, &|h| all.get(h).cloned().unwrap_or_default());
         assert_eq!(one, BTreeSet::from([b]));
     }
 
@@ -901,12 +972,20 @@ mod tests {
             }
         }"#;
         let (replicas, cs) = extract_deploy_params(compose, "");
-        assert_eq!(replicas, Some(2));
+        assert_eq!(replicas, Some(Replicas::Absolute(2)));
         assert_eq!(cs.len(), 2);
         let zone_c = cs.iter().find(|c| c.label == "zone").expect("zone constraint");
         assert_eq!(zone_c.op, ConstraintOp::Eq);
         let arch_c = cs.iter().find(|c| c.label == "arch").expect("arch constraint");
         assert_eq!(arch_c.op, ConstraintOp::Ne);
+
+        // 百分比写法：`"100%"`（字符串）被解析为 Percent(100)。
+        let pct_compose = br#"{
+            "services": {"api": {"deploy": {"replicas": "100%"}}}
+        }"#;
+        let (pct, pct_cs) = extract_deploy_params(pct_compose, "");
+        assert_eq!(pct, Some(Replicas::Percent(100)));
+        assert!(pct_cs.is_empty());
 
         let one = single_replica_compose_json(compose);
         let v: serde_json::Value = serde_json::from_slice(&one).unwrap();

@@ -76,7 +76,7 @@ impl Default for Healthcheck {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deploy {
-    pub replicas: Option<u32>,
+    pub replicas: Option<Replicas>,
     pub constraints: Vec<NodeConstraint>,
 }
 
@@ -86,6 +86,100 @@ impl Default for Deploy {
             replicas: None,
             constraints: Vec::new(),
         }
+    }
+}
+
+/// `deploy.replicas`：节点级放置数量，可以是**绝对个数**（`2`），也可以是
+/// **占符合约束成员节点数的百分比**（`"100%"` 表示每个合格节点都部署）。
+///
+/// YAML/JSON 里两种写法都接受：数字按绝对个数，带 `%` 的字符串按百分比；
+/// 其它写法直接报错（不静默降级）。百分比在 [`Replicas::resolve_node_count`] 里
+/// 统一换算：向上取整，非零百分比至少 1 个（只要候选节点非空），`100%` 即全部。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replicas {
+    /// 绝对个数（>= 1）。
+    Absolute(u32),
+    /// 占符合约束成员节点数的百分比（1..=100）。
+    Percent(u8),
+}
+
+impl Replicas {
+    /// 解析 `"50%"` 形式的字符串；不带 `%` 或非数字返回 `None`。
+    pub fn parse_percent(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let digits = s.strip_suffix('%')?.trim();
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n: u32 = digits.parse().ok()?;
+        if n == 0 || n > 100 {
+            return None;
+        }
+        Some(Replicas::Percent(n as u8))
+    }
+
+    /// 把放置数量换算成目标节点个数（候选数 = 通过 `constraints` 过滤后的节点数）。
+    ///
+    /// 绝对个数：`min(n, 候选数)`；百分比：`ceil(候选数 * p / 100)`，非零百分比
+    /// 且候选非空时至少 1 个，`100%` 就是全部候选。两者都保证不超过候选数。
+    pub fn resolve_node_count(self, eligible_count: usize) -> usize {
+        if eligible_count == 0 {
+            return 0;
+        }
+        match self {
+            Replicas::Absolute(n) => (n as usize).min(eligible_count),
+            Replicas::Percent(p) => {
+                let exact = eligible_count * (p as usize);
+                let ceil = exact.div_ceil(100);
+                ceil.clamp(1, eligible_count)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Replicas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Replicas::Absolute(n) => write!(f, "{n}"),
+            Replicas::Percent(p) => write!(f, "{p}%"),
+        }
+    }
+}
+
+impl Serialize for Replicas {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Replicas::Absolute(n) => s.serialize_u32(*n),
+            Replicas::Percent(p) => s.serialize_str(&format!("{p}%")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Replicas {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = Replicas;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("整数副本数或百分比字符串（如 \"100%\"）")
+            }
+            fn visit_u64<E: serde::de::Error>(self, n: u64) -> std::result::Result<Replicas, E> {
+                u32::try_from(n)
+                    .map(Replicas::Absolute)
+                    .map_err(|_| E::custom("deploy.replicas 过大"))
+            }
+            fn visit_i64<E: serde::de::Error>(self, n: i64) -> std::result::Result<Replicas, E> {
+                if n < 0 {
+                    return Err(E::custom("deploy.replicas 不能为负"));
+                }
+                self.visit_u64(n as u64)
+            }
+            fn visit_str<E: serde::de::Error>(self, raw: &str) -> std::result::Result<Replicas, E> {
+                Replicas::parse_percent(raw)
+                    .ok_or_else(|| E::custom(format!("deploy.replicas 百分比必须是 1%~100% 的 `N%` 形式，得到 {raw:?}")))
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -391,7 +485,7 @@ fn parse_service(name: &str, body: &Value) -> Result<Service> {
     })
 }
 
-fn validate_service(name: &str, ext: &AisleExtension, replicas: Option<u32>) -> Result<()> {
+fn validate_service(name: &str, ext: &AisleExtension, replicas: Option<Replicas>) -> Result<()> {
     let path = format!("services.{name}.x-aisle");
     if ext.source.trim().is_empty() {
         return Err(Error::Compose(format!("{path}.source 不能为空")));
@@ -411,19 +505,22 @@ fn validate_service(name: &str, ext: &AisleExtension, replicas: Option<u32>) -> 
         net.validate()
             .map_err(|e| Error::Compose(format!("{path}.net: {e}")))?;
     }
-    if let Some(r) = replicas {
-        if r == 0 {
-            return Err(Error::Compose(format!(
-                "services.{name}.deploy.replicas 必须 >= 1（缩到 0 请用 x-aisle.scale.min-scale）"
-            )));
+    match replicas {
+        Some(Replicas::Absolute(r)) => {
+            if r == 0 {
+                return Err(Error::Compose(format!(
+                    "services.{name}.deploy.replicas 必须 >= 1（缩到 0 请用 x-aisle.scale.min-scale）"
+                )));
+            }
+            if r > ext.scale.max_scale && ext.scale.max_scale != default_max_scale() {
+                // 两者同时显式指定时取一致语义，不一致直接拒绝，避免歧义。
+                return Err(Error::Compose(format!(
+                    "services.{name}.deploy.replicas({r}) 超过 x-aisle.scale.max-scale({})",
+                    ext.scale.max_scale
+                )));
+            }
         }
-        if r > ext.scale.max_scale && ext.scale.max_scale != default_max_scale() {
-            // 两者同时显式指定时取一致语义，不一致直接拒绝，避免歧义。
-            return Err(Error::Compose(format!(
-                "services.{name}.deploy.replicas({r}) 超过 x-aisle.scale.max-scale({})",
-                ext.scale.max_scale
-            )));
-        }
+        Some(Replicas::Percent(_)) | None => {}
     }
 
     // traffic 权重总和必须等于 100；`latestRevision: true` 只能出现一次。
@@ -816,6 +913,35 @@ pub fn parse_duration_str(s: &str) -> std::result::Result<Duration, String> {
     Ok(total)
 }
 
+/// 解析 `deploy.replicas`：整数（绝对个数）或 `"N%"` 字符串（成员节点百分比）。
+fn parse_replicas(name: &str, value: &Value) -> Result<Replicas> {
+    if value.is_null() {
+        return Err(Error::Compose(format!(
+            "services.{name}.deploy.replicas 必须是整数或百分比字符串（如 \"100%\"）"
+        )));
+    }
+    if let Some(n) = value.as_u64() {
+        if n == 0 {
+            return Err(Error::Compose(format!(
+                "services.{name}.deploy.replicas 必须 >= 1（缩到 0 请用 x-aisle.scale.min-scale）"
+            )));
+        }
+        return u32::try_from(n)
+            .map(Replicas::Absolute)
+            .map_err(|_| Error::Compose(format!("services.{name}.deploy.replicas 过大")));
+    }
+    if let Some(s) = value.as_str() {
+        return Replicas::parse_percent(s).ok_or_else(|| {
+            Error::Compose(format!(
+                "services.{name}.deploy.replicas 百分比必须是 1%~100% 的 `N%` 形式（如 \"100%\"），得到 `{s}`"
+            ))
+        });
+    }
+    Err(Error::Compose(format!(
+        "services.{name}.deploy.replicas 必须是整数或百分比字符串（如 \"100%\"），得到 {value:?}"
+    )))
+}
+
 fn parse_deploy(name: &str, value: Option<&Value>) -> Result<Deploy> {
     let mut deploy = Deploy::default();
     let Some(v) = value else {
@@ -836,13 +962,7 @@ fn parse_deploy(name: &str, value: Option<&Value>) -> Result<Deploy> {
         }
     }
     if let Some(r) = map.get(Value::from("replicas")) {
-        let r = r.as_u64().ok_or_else(|| {
-            Error::Compose(format!("services.{name}.deploy.replicas 必须是整数"))
-        })?;
-        deploy.replicas = Some(
-            u32::try_from(r)
-                .map_err(|_| Error::Compose(format!("services.{name}.deploy.replicas 过大")))?,
-        );
+        deploy.replicas = Some(parse_replicas(name, r)?);
     }
     if let Some(placement) = map.get(Value::from("placement")) {
         let pm = placement.as_mapping().ok_or_else(|| {

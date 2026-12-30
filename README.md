@@ -68,9 +68,14 @@ cargo build -p aisle-node --bin aisled -p aisle-cli --bin aisle
 ```yaml
 deploy:
   replicas: 2                 # 期望在 2 个成员节点各拉 1 个实例（默认包含发起发布的节点）
+  # replicas: "100%"          # 也可以写百分比：占符合约束成员节点数的比例；100% = 每个节点都部署
   placement:
     constraints: ["node.labels.zone == solo"]   # 可选：只在打了该标签的节点运行
 ```
+
+- `replicas` 支持**绝对个数**（`2`）或**百分比**（`"100%"`、`"50%"`）：百分比按符合
+  `constraints` 的成员节点数换算（向上取整，非零至少 1 个，`100%` 即全部合格节点）。
+  `x-aisle.scale.min-scale` / `max-scale` 仍是每节点上的本地进程副本数。
 
 - 发布后各节点经 `aisle/sync/1` 自动对账期望状态；目标节点凭 `bundle_ticket` 经 iroh-blobs 拉源码、验签、离线构建并拉起，不需要手动操作对端。`aisle app down <app>` 也会跨节点同步停止所有托管实例。
 - `aisle node label set zone solo --socket ...` 写入的节点标签会同步参与后续放置计算。

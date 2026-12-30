@@ -66,7 +66,7 @@ fn parses_full_compose_subset_and_x_aisle() {
     assert_eq!(hc.test, vec!["HTTP", "/_/health"]);
     assert_eq!(hc.interval.as_secs(), 10);
     assert_eq!(hc.timeout.as_secs(), 3);
-    assert_eq!(svc.deploy.replicas, Some(3));
+    assert_eq!(svc.deploy.replicas, Some(aisle_publish::compose::Replicas::Absolute(3)));
     assert_eq!(svc.deploy.constraints[0].label, "region");
     assert_eq!(svc.deploy.constraints[0].value, "east");
     let ext = &svc.x_aisle;
@@ -81,6 +81,57 @@ fn parses_full_compose_subset_and_x_aisle() {
     assert!(ext.traffic[0].latest_revision);
     assert_eq!(ext.traffic[1].revision_name.as_deref(), Some("rev-previous"));
     assert_eq!(ext.triggers.len(), 2);
+}
+
+#[test]
+fn deploy_replicas_accepts_absolute_count_or_percent_of_member_nodes() {
+    // 绝对个数。
+    let abs = ComposeFile::parse(
+        "services:\n  api:\n    deploy:\n      replicas: 2\n    x-aisle:\n      source: s\n",
+    )
+    .unwrap();
+    assert_eq!(
+        abs.services["api"].deploy.replicas,
+        Some(aisle_publish::compose::Replicas::Absolute(2))
+    );
+
+    // 百分比（占符合约束的成员节点数）：100% = 每个节点都部署。
+    let pct = ComposeFile::parse(
+        "services:\n  api:\n    deploy:\n      replicas: \"100%\"\n    x-aisle:\n      source: s\n",
+    )
+    .unwrap();
+    assert_eq!(
+        pct.services["api"].deploy.replicas,
+        Some(aisle_publish::compose::Replicas::Percent(100))
+    );
+    assert_eq!(
+        aisle_publish::compose::Replicas::Percent(100).resolve_node_count(5),
+        5,
+        "100% 覆盖所有合格节点"
+    );
+    let half = ComposeFile::parse(
+        "services:\n  api:\n    deploy:\n      replicas: \"50%\"\n    x-aisle:\n      source: s\n",
+    )
+    .unwrap();
+    assert_eq!(
+        half.services["api"].deploy.replicas,
+        Some(aisle_publish::compose::Replicas::Percent(50))
+    );
+    assert_eq!(
+        aisle_publish::compose::Replicas::Percent(50).resolve_node_count(5),
+        3,
+        "50% of 5 向上取整为 3"
+    );
+    assert_eq!(aisle_publish::compose::Replicas::Percent(50).resolve_node_count(4), 2);
+
+    // 非法写法一律报错并带字段路径（不静默降级）。
+    for bad in ["0", "\"0%\"", "\"101%\"", "\"50\"", "\"abc%\"", "1.5"] {
+        let err = ComposeFile::parse(&format!(
+            "services:\n  api:\n    deploy:\n      replicas: {bad}\n    x-aisle:\n      source: s\n"
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("deploy.replicas"), "{bad}: {err}");
+    }
 }
 
 #[test]

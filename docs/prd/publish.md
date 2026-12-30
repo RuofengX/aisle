@@ -73,7 +73,7 @@ services:
       interval: 10s
       timeout: 3s
     deploy:
-      replicas: 3                        # 标准字段：副本数（与 min-scale 二选一或取上限语义见下文）
+      replicas: 3                        # 标准字段：放置节点数（整数，或 "100%" 这样的百分比；见下文）
       placement:
         constraints:                     # 标准字段：节点标签约束
           - node.labels.region == east
@@ -106,6 +106,12 @@ services:
   - 一份期望配置（源码 commit + 构建参数 + 环境变量 + 资源配额）对应一个不可变 `Revision`。
   - `Revision` 状态：`Building` → `Pending`（已构建，拉起中）→ `Ready`（健康检查与 `/_/ready` 通过）或 `Failed`。
   - **失败保护**：构建失败、签名不符、`/_/ready` 超时或启动即崩溃 → `Revision` 标 `Failed`，**旧 `Revision` 继续提供服务**，不中断线上流量。
+- **节点级放置（`deploy.replicas`）**：
+  - 决定**哪些成员节点**各跑 1 个实例（集群总实例数由放置目标节点数表达）。
+  - 支持**绝对个数**（`replicas: 2`）或**百分比**（`replicas: "100%"` / `"50%"`）：百分比按通过
+    `deploy.placement.constraints` 过滤后的成员节点数换算，`ceil(合格节点数 × P / 100)`，非零
+    百分比在存在合格节点时至少 1 个，`100%` 表示每个合格节点都部署。各节点用同一确定性函数
+    计算，结果一致。
 - **弹性伸缩（min-scale / max-scale）**：
   - 每个服务实例受本机 `aisled` 的进程 supervisor 管理。副本目标数由放置策略（哪些节点该跑）与伸缩配置共同决定。
   - `min-scale`：最少保持运行的实例数（延迟敏感服务设 `min-scale: 1`）。

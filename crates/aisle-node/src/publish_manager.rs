@@ -1189,6 +1189,9 @@ fn extract_service_plans(
             let scale_obj = svc_val.get("x-aisle").and_then(|x| x.get("scale"));
             let scale_min = u64_field(scale_obj.and_then(|s| s.get("min-scale")))
                 .or_else(|| u64_field(scale_obj.and_then(|s| s.get("min_scale"))));
+            // `deploy.replicas` 可以是整数或 `"N%"`：前者兼顾本地副本数，
+            // 后者是**节点级**放置比例（每个合格节点 1 个实例），由
+            // `desired_sync` 的放置集合体现，本地副本数回退为 1。
             let replicas = u64_field(svc_val.pointer("/deploy/replicas"));
             let min_scale = scale_min.or(replicas).unwrap_or(1).min(MAX_REVISION_SEQ_REPLICAS_CAP as u64) as u32;
             let max_scale = u64_field(scale_obj.and_then(|s| s.get("max-scale")))

@@ -12,7 +12,7 @@ services:
       interval: 10s
       timeout: 3s
     deploy:
-      replicas: 3
+      replicas: 3            # 或 "100%"：占符合 constraints 的成员节点数的百分比
       placement:
         constraints:
           - node.labels.role == worker

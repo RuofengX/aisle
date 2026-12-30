@@ -111,7 +111,7 @@ async fn run_publish_assertions(
     let lib_set = compute_placement_set(
         &node_a.endpoint_id_hex,
         &node_a.endpoint_id_hex,
-        Some(2),
+        Some(aisle_publish::compose::Replicas::Absolute(2)),
         &[],
         &sorted_hex,
         &|_| Default::default(),
