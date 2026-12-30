@@ -15,7 +15,9 @@
 //!    `/status` 返回 JSON 统计，`/dns/records` 返回 Magic DNS 记录；
 //! 5. Magic DNS（默认开启，`VPN_DNS_LISTEN` 默认 `127.0.0.1:5353`）：UDP+TCP 权威应答器，
 //!    把 `NetInfo.peers[].display_name`（核心已规范化+去重）解析到成员虚拟 IPv6；
-//!    不接管系统 DNS、不递归、不转发。
+//!    不递归、不转发；
+//! 6. 系统级 DNS（`VPN_SYSTEM_DNS`，默认 `auto`）：TUN 与 Magic DNS 就绪后，把该域
+//!    按 split DNS 注册到宿主解析器（`systemd-resolved`），退出时撤销；不接管默认路由。
 
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +33,11 @@ use aisle_vpn::ipv6::{
     MAX_L3_PACKET_BYTES,
 };
 use aisle_vpn::policy::AppPortPolicy;
-use aisle_vpn::ready::{DnsStatus, ReadyVerdict, TunStatus, evaluate_ready};
+use aisle_vpn::ready::{evaluate_ready, DnsStatus, ReadyVerdict, TunStatus};
+use aisle_vpn::system_dns::{
+    classify_failure, parse_ip_link_ifindex, parse_mode, plan_apply, plan_revert,
+    resolved_sees_same_link, ApplyPlan, ClassifiedFailure, SystemDnsMode, SystemDnsStatus,
+};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -132,6 +138,8 @@ struct AppState {
     dns_records: Mutex<Arc<DnsRecords>>,
     /// Magic DNS 绑定/运行状态（附加能力）。
     dns_status: Mutex<DnsStatus>,
+    /// 系统级 DNS（Magic DNS 注册到宿主解析器）的状态。
+    system_dns: Mutex<SystemDnsStatus>,
     stats: Stats,
 }
 
@@ -146,6 +154,7 @@ impl AppState {
             prefix_route: Mutex::new(None),
             dns_records: Mutex::new(Arc::new(DnsRecords::default())),
             dns_status: Mutex::new(DnsStatus::Disabled),
+            system_dns: Mutex::new(SystemDnsStatus::Disabled),
             stats: Stats::default(),
         }
     }
@@ -166,14 +175,24 @@ impl AppState {
         self.dns_status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn system_dns_snapshot(&self) -> SystemDnsStatus {
+        self.system_dns.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_system_dns(&self, status: SystemDnsStatus) {
+        *self.system_dns.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
     fn ready_verdict(&self) -> ReadyVerdict {
         let tunnel = self.tunnel.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let tun = self.tun.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let dns = self.dns_status_snapshot();
+        let system_dns = self.system_dns_snapshot();
         evaluate_ready(
             tunnel.as_ref().map(|_| ()).map_err(|s| s.as_str()),
             &tun,
             &dns,
+            &system_dns,
         )
     }
 }
@@ -195,6 +214,8 @@ struct Config {
     dns_domain: String,
     /// `VPN_DNS_MAX_UDP_BYTES`（默认 512；压小可触发 TC=1，用于测试 TCP 回退）。
     dns_max_udp_bytes: usize,
+    /// `VPN_SYSTEM_DNS`（默认 `auto`）：是否把 Magic DNS 按域注册到宿主解析器。
+    system_dns: SystemDnsMode,
 }
 
 impl Config {
@@ -244,6 +265,7 @@ impl Config {
             .filter(|n| *n > 0)
             .map(|n| n.clamp(16, 4096))
             .unwrap_or(dns::DNS_UDP_MAX_BYTES);
+        let system_dns = parse_mode(std::env::var("VPN_SYSTEM_DNS").ok().as_deref())?;
         Ok(Self {
             http_port,
             tun_name,
@@ -259,6 +281,7 @@ impl Config {
             dns_listen,
             dns_domain,
             dns_max_udp_bytes,
+            system_dns,
         })
     }
 }
@@ -384,6 +407,243 @@ async fn remove_prefix_route(state: &AppState, dev: &str) {
         match run_ip(&["-6", "route", "del", &cidr, "dev", dev]).await {
             Ok(()) => now_log("cleanup", &format!("removed prefix route {cidr} dev {dev}")),
             Err(e) => now_log("cleanup", &format!("remove prefix route {cidr}: {e}")),
+        }
+    }
+}
+
+/// 本命名空间里 `<name>` 的 ifindex（`ip -o link show <name>`）；不存在/命令失败 → `None`。
+async fn local_link_ifindex(link_name: &str) -> Option<u32> {
+    let out = tokio::process::Command::new("ip")
+        .args(["-o", "link", "show", link_name])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ip_link_ifindex(&text, link_name)
+}
+
+/// 宿主 `systemd-resolved` 自己枚举的链路表（`resolvectl status`），用于比对 ifindex。
+async fn resolved_status_text() -> Option<String> {
+    let out = tokio::process::Command::new("resolvectl")
+        .args(["--no-ask-password", "status"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// 宿主解析器能不能被用来注册：`resolvectl` 可执行且 `systemd-resolved` 在回答。
+async fn resolved_available() -> bool {
+    resolved_status_text().await.is_some()
+}
+
+/// 执行一次 `resolvectl`（不经 shell）；失败时把输出归类，便于判定是否缺管理员授权。
+async fn run_resolvectl(args: &[String]) -> Result<(), ClassifiedFailure> {
+    let out = tokio::process::Command::new("resolvectl")
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| ClassifiedFailure {
+            needs_admin: false,
+            message: format!("spawn resolvectl failed: {e}"),
+        })?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let mut text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if text.is_empty() {
+        text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    Err(classify_failure(&text))
+}
+
+/// 按计划把 Magic DNS 按域注册到宿主解析器（`resolvectl` 三步：关默认路由 → 设域 → 设 DNS）。
+async fn apply_resolvectl(plan: &ApplyPlan) -> Result<(), ClassifiedFailure> {
+    for step in &plan.steps {
+        run_resolvectl(step).await?;
+    }
+    Ok(())
+}
+
+/// 系统级 DNS 监督任务：等 TUN 与 Magic DNS 都就绪后，把 Magic DNS 按域注册到
+/// 宿主解析器；退出或 TUN 消失时撤销。`off` 模式完全不碰系统 DNS。
+async fn system_dns_supervisor(
+    state: Arc<AppState>,
+    cfg: Arc<Config>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if cfg.system_dns == SystemDnsMode::Off {
+        state.set_system_dns(SystemDnsStatus::Disabled);
+        return;
+    }
+    if !cfg.dns_enabled {
+        state.set_system_dns(SystemDnsStatus::Skipped(
+            "magic dns is disabled (VPN_DNS_ENABLED=false)".into(),
+        ));
+        return;
+    }
+    let required = cfg.system_dns == SystemDnsMode::Required;
+    state.set_system_dns(SystemDnsStatus::Pending("waiting_for_tun_and_dns"));
+    let mut backoff = Duration::from_secs(1);
+    let mut applied_link: Option<String> = None;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        // 1. 只在 TUN 已配置、且 Magic DNS 已在监听时才能算注册地址。
+        let tun_configured = matches!(
+            *state.tun.lock().unwrap_or_else(|e| e.into_inner()),
+            TunStatus::Configured { .. }
+        );
+        let dns_listen = match state.dns_status_snapshot() {
+            DnsStatus::Listening(addr) => addr.parse::<SocketAddr>().ok(),
+            _ => None,
+        };
+        let (Some(_), Some(listen_addr)) = (tun_configured.then_some(()), dns_listen) else {
+            state.set_system_dns(SystemDnsStatus::Pending("waiting_for_tun_and_dns"));
+            sleep_or_shutdown(&mut shutdown, Duration::from_millis(500)).await;
+            continue;
+        };
+        // 2. 宿主是否有 systemd-resolved：没有则在 auto 下跳过（不阻塞 ready），
+        //    required 下报失败。
+        if !resolved_available().await {
+            state.set_system_dns(match required {
+                true => SystemDnsStatus::Failed {
+                    message: "`resolvectl`/systemd-resolved is not available on the host".into(),
+                    needs_admin: false,
+                    required: true,
+                },
+                false => SystemDnsStatus::Skipped(
+                    "`resolvectl`/systemd-resolved is not available on the host".into(),
+                ),
+            });
+            return;
+        }
+        // 3. 只在宿主网络命名空间里注册：先拿本命名空间的 ifindex 与宿主 resolved
+        //    自己枚举的链路表比对（同名同 ifindex 才允许）；拿不到任一信息则视为
+        //    不能安全注册（不同 netns 会把 ifindex 指向宿主的另一个接口）。
+        let local_ifindex = local_link_ifindex(&cfg.tun_name).await;
+        let resolved_status = resolved_status_text().await;
+        let sees_same_link = matches!(
+            (local_ifindex, resolved_status.as_deref()),
+            (Some(index), Some(status)) if resolved_sees_same_link(status, &cfg.tun_name, index)
+        );
+        if !sees_same_link {
+            let reason = format!(
+                "host systemd-resolved does not expose link {:?} with the same ifindex \
+                 (app is not in the host network namespace, or the link is invisible to resolved)",
+                cfg.tun_name
+            );
+            state.set_system_dns(match required {
+                true => SystemDnsStatus::Failed {
+                    message: reason,
+                    needs_admin: false,
+                    required: true,
+                },
+                false => SystemDnsStatus::Skipped(reason),
+            });
+            return;
+        }
+        // 4. 构造并执行注册计划。
+        //    配置本身不成立（空域/非回环监听/非法域名）在 auto 下视为「无法注册」
+        //    → Skipped；在 required 下是失败（用户显式要求系统级 DNS）。
+        let plan = match plan_apply(&cfg.tun_name, listen_addr, &cfg.dns_domain) {
+            Ok(p) => p,
+            Err(e) => {
+                now_log("system-dns", &format!("cannot register: {e}"));
+                state.set_system_dns(match required {
+                    true => SystemDnsStatus::Failed {
+                        message: e,
+                        needs_admin: false,
+                        required: true,
+                    },
+                    false => SystemDnsStatus::Skipped(e),
+                });
+                return;
+            }
+        };
+        match apply_resolvectl(&plan).await {
+            Ok(()) => {
+                state.set_system_dns(SystemDnsStatus::Applied {
+                    backend: "systemd-resolved",
+                    link: plan.link.clone(),
+                    server: plan.server.clone(),
+                    domain: plan.domain.clone(),
+                });
+                now_log(
+                    "system-dns",
+                    &format!(
+                        "registered domain={} -> {} via link={} (default-route=no)",
+                        plan.domain, plan.server, plan.link
+                    ),
+                );
+                applied_link = Some(plan.link.clone());
+                break;
+            }
+            Err(failure) => {
+                let hint = if failure.needs_admin {
+                    " (needs polkit/admin authorization for org.freedesktop.resolve1; \
+                     run as root or grant a polkit rule)"
+                } else {
+                    ""
+                };
+                let message = format!("{}{}", failure.message, hint);
+                now_log("system-dns", &format!("apply failed: {message}"));
+                state.set_system_dns(SystemDnsStatus::Failed {
+                    message,
+                    needs_admin: failure.needs_admin,
+                    required,
+                });
+                // auto 模式下缺管理员授权不会自己好转（每次都要重试无意义），
+                // 只保留状态与日志，不阻塞、不空转。
+                if !required && failure.needs_admin {
+                    return;
+                }
+                sleep_or_shutdown(&mut shutdown, backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+            }
+        }
+    }
+
+    // 已注册后：保持到停机或 TUN 消失，然后撤销（不把系统解析器留在死地址上）。
+    if let Some(link) = applied_link {
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let tun_configured = matches!(
+                *state.tun.lock().unwrap_or_else(|e| e.into_inner()),
+                TunStatus::Configured { .. }
+            );
+            if !tun_configured {
+                break;
+            }
+            sleep_or_shutdown(&mut shutdown, Duration::from_secs(1)).await;
+        }
+        revert_system_dns(&state, &link).await;
+    }
+}
+
+/// 撤销系统级 DNS 注册（`resolvectl revert <link>`），并更新状态。
+async fn revert_system_dns(state: &AppState, link: &str) {
+    let args = plan_revert(link);
+    match run_resolvectl(&args).await {
+        Ok(()) => {
+            now_log("system-dns", &format!("reverted link={link}"));
+            state.set_system_dns(SystemDnsStatus::Disabled);
+        }
+        Err(failure) => {
+            now_log(
+                "system-dns",
+                &format!("revert link={link} failed: {}", failure.message),
+            );
         }
     }
 }
@@ -722,9 +982,45 @@ async fn http_status(State(state): State<Arc<AppState>>) -> Response {
         "tun": tun_json,
         "prefix_route_added": prefix_route,
         "dns": dns_status_json(&state),
+        "system_dns": system_dns_json(&state),
         "stats": state.stats.snapshot_json(),
     });
     (StatusCode::OK, Json(body)).into_response()
+}
+
+fn system_dns_json(state: &AppState) -> serde_json::Value {
+    let status = state.system_dns_snapshot();
+    match &status {
+        SystemDnsStatus::Disabled => serde_json::json!({ "status": "disabled" }),
+        SystemDnsStatus::Pending(reason) => {
+            serde_json::json!({ "status": "pending", "reason": reason })
+        }
+        SystemDnsStatus::Skipped(reason) => {
+            serde_json::json!({ "status": "skipped", "reason": reason })
+        }
+        SystemDnsStatus::Applied {
+            backend,
+            link,
+            server,
+            domain,
+        } => serde_json::json!({
+            "status": "applied",
+            "backend": backend,
+            "link": link,
+            "server": server,
+            "domain": domain,
+        }),
+        SystemDnsStatus::Failed {
+            message,
+            needs_admin,
+            required,
+        } => serde_json::json!({
+            "status": "failed",
+            "error": message,
+            "needs_admin": needs_admin,
+            "required": required,
+        }),
+    }
 }
 
 fn dns_status_json(state: &AppState) -> serde_json::Value {
@@ -805,7 +1101,7 @@ fn rebuild_dns_records(cfg: &Config, info: &NetInfo) -> DnsRecords {
 }
 
 /// 内置 Magic DNS 应答器：UDP + TCP 同一端口，每次查询独立任务（并发、有界）。
-/// 不递归、不转发、不改系统 DNS；绑定失败写入 `dns_status`（`/_ready` 503）。
+/// 不递归、不转发；绑定失败写入 `dns_status`（`/_ready` 503）。
 async fn dns_server(
     state: Arc<AppState>,
     cfg: Arc<Config>,
@@ -916,7 +1212,7 @@ async fn run() -> Result<(), String> {
     now_log(
         "start",
         &format!(
-            "mode=tun instance_id={} endpoint_id={} http_port={} tun_name={} add_prefix_route={} dns_enabled={} dns_listen={} dns_domain={:?}",
+            "mode=tun instance_id={} endpoint_id={} http_port={} tun_name={} add_prefix_route={} dns_enabled={} dns_listen={} dns_domain={:?} system_dns={:?}",
             ctx.instance_id(),
             ctx.endpoint_id(),
             cfg.http_port,
@@ -924,7 +1220,8 @@ async fn run() -> Result<(), String> {
             cfg.add_prefix_route,
             cfg.dns_enabled,
             cfg.dns_listen,
-            cfg.dns_domain
+            cfg.dns_domain,
+            cfg.system_dns
         ),
     );
 
@@ -938,8 +1235,10 @@ async fn run() -> Result<(), String> {
         let _ = sig_tx.send(true);
     });
 
-    // 3. Magic DNS（附加能力）：默认监听 127.0.0.1:5353，不接管系统 DNS。
+    // 3. Magic DNS（附加能力）：默认监听 127.0.0.1:5353。
     //    `VPN_DNS_ENABLED=false` 时不启动（状态保持 Disabled，不影响 /_/ready）。
+    //    系统级 DNS（`VPN_SYSTEM_DNS`，默认 `auto`）：TUN 与 Magic DNS 就绪后，把该域
+    //    注册到宿主解析器（split DNS，不接管默认路由）。
     let dns_task = if cfg.dns_enabled {
         Some(tokio::spawn(dns_server(
             state.clone(),
@@ -950,6 +1249,11 @@ async fn run() -> Result<(), String> {
         now_log("dns", "disabled by VPN_DNS_ENABLED");
         None
     };
+    let system_dns_task = tokio::spawn(system_dns_supervisor(
+        state.clone(),
+        cfg.clone(),
+        shutdown_rx.clone(),
+    ));
 
     // 4. 网络 supervisor。
     let supervisor = tokio::spawn(net_supervisor(
@@ -990,12 +1294,17 @@ async fn run() -> Result<(), String> {
     // 8. 优雅清理：停任务 → 停 DNS → 删前缀路由（若加了）→ 关闭 TUN 设备。
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), supervisor).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), system_dns_task).await;
     if let Some(t) = dns_task {
         t.abort();
     }
     stats_task.abort();
     remove_prefix_route(&state, &cfg.tun_name).await;
     state.tun_device.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // 进程退出前再确认一次撤销（supervisor 可能因超时没来得及完成）。
+    if let SystemDnsStatus::Applied { link, .. } = state.system_dns_snapshot() {
+        revert_system_dns(&state, &link).await;
+    }
     now_log("exit", &format!("final stats: {}", state.stats.summary_line()));
     Ok(())
 }

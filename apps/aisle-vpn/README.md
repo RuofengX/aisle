@@ -26,15 +26,59 @@
 ## Magic DNS（成员设备名 → 虚拟 IPv6）
 
 app 内置一个**权威应答器**（hickory-proto 编解码 + 自写最小 UDP/TCP 循环），
-把成员设备的「设备名」解析到它的虚拟 IPv6。它**不接管系统 DNS**：只监听配置的
-回环地址（默认 `127.0.0.1:5353`），不修改 `/etc/resolv.conf`、不递归、不转发、
-不劫持 53 端口（除非你显式把 `VPN_DNS_LISTEN` 改成 `127.0.0.1:53`）。
+把成员设备的「设备名」解析到它的虚拟 IPv6。应答器本身只监听配置的回环地址（默认
+`127.0.0.1:5353`），不递归、不转发；但它可以**按单个域注册到系统解析器**（见下节），
+让系统直接解析成员设备名，而不是只让显式指定端口/地址的程序可用。
 
 > 注意：很多宿主机 5353/udp 被 mDNS（Avahi）占着，且 Landlock 只放行
 > `PORT` 与 `AISLE_EXTRA_BIND_PORTS` 的端口。因此本仓两份 `compose*.yaml` 都
 > 显式用 `VPN_DNS_LISTEN: "127.0.0.1:5354"` 并把 `5354` 写进
 > `AISLE_EXTRA_BIND_PORTS`。绑不上时 `/_/ready` 报 `503 dns_bind_failed: <err>`，
 > app 按 1s→2s→4s→封顶 10s 退避重绑，端口释放后自动恢复 200。
+
+## 系统级 DNS（`VPN_SYSTEM_DNS`，默认 `auto`）
+
+只要 TUN 已配置、Magic DNS 已在监听，app 就尝试把**单一域**（`VPN_DNS_DOMAIN`，默认
+`aisle`）注册到宿主解析器，使 `ping6 alice-laptop`、`curl http://alice-laptop:8080/`、
+浏览器等无需任何 per-app 配置即可解析成员名：
+
+```bash
+# 启用后（默认 auto），系统解析：
+resolvectl query alice-laptop        # → 成员虚拟 IPv6（search domain 补全）
+resolvectl query alice-laptop.aisle  # → 成员虚拟 IPv6
+curl http://alice-laptop:8080/       # 走系统解析器
+```
+
+实现（Linux `systemd-resolved` 后端）与关键约束：
+
+- 通过 `resolvectl --no-ask-password` 在 TUN 链路（`VPN_TUN_NAME`，默认 `aisle0`）上
+  按顺序设三项：`default-route no` → `domain <domain>` → `dns <loopback:port>`；
+  **不接管默认 DNS 路由**，其它域名（公网、公司内网）仍走本机原有 DNS（split DNS）。
+- 只在「宿主 `systemd-resolved` 自己枚举的链路表里存在同名且同 ifindex 的链路」时
+  才下发（拿 `resolvectl status` 与 `ip -o link show <name>` 比对）：在其它 netns 里
+  ifindex 指向宿主的另一个接口，绝不误改。
+- 退出（SIGTERM/ctrl-c）或 TUN 消失时用 `resolvectl revert <link>` 恢复链路默认值；
+  不会把系统解析器留在已失效的本地地址上。
+- **权限**：`org.freedesktop.resolve1` 的配置方法默认受 polkit `auth_admin_keep`
+  保护。无管理员授权的环境（普通用户、非交互服务）会得到交互认证要求/拒绝；
+  app 把它归类为 `needs_admin`，在日志与 `GET /status` 的 `system_dns` 字段如实上报，
+  不静默假装生效。可行授权方式：
+  - 以 root（或带 `CAP_NET_ADMIN` 的 systemd unit）运行；
+  - 或在 `/etc/polkit-1/rules.d/` 里为运行 app 的用户放行
+    `org.freedesktop.resolve1.set-dns-servers` / `set-domains` / `set-default-route`；
+  - 或者给 `resolvectl` 一条 `sudoers` NOPASSWD 规则。
+  这些都不需要「比 TUN 本身更高」的权限：TUN 已经要求 `CAP_NET_ADMIN` + 管理员
+  `setcap`，同一层授权即可覆盖。
+- 三种模式：
+
+| `VPN_SYSTEM_DNS` | 行为 |
+| --- | --- |
+| `auto`（默认） | 能注册就注册；无 `resolvectl`、非宿主 netns、无 polkit 授权等只记录 `skipped` / `failed` 状态，**不影响 `/_/ready`**（Magic DNS 仍可用 `dig @127.0.0.1 -p <port>`） |
+| `required` | 必须注册成功；失败时 `/_/ready` 返回 `503 system_dns_failed: <err>`，fail-closed |
+| `off` | 完全不碰系统 DNS，行为与旧版一致 |
+
+> 系统 DNS 只覆盖单个域；`VPN_DNS_DOMAIN` 为空时无法注册（`auto` 下记为 `skipped`）。
+> `VPN_DNS_LISTEN` 必须是回环地址（系统解析器只能连到本机回环）。
 
 设备名来自成员令牌的 `name()` fact；核心在 `NetInfo.peers[].display_name` 里
 返回已经过以下规范化与去重的结果：
@@ -48,19 +92,17 @@ app 内置一个**权威应答器**（hickory-proto 编解码 + 自写最小 UDP
 ### 用法
 
 ```bash
-# 直接查内置应答器（不会改系统的 DNS 配置）
+# 直接查内置应答器（不改系统配置；系统级注册见上一节）
 dig @127.0.0.1 -p 5353 alice-laptop.aisle AAAA
 # 也可以省略域后缀（VPN_DNS_DOMAIN 非空时两种写法都可）
 dig @127.0.0.1 -p 5353 alice-laptop AAAA
 # 反向 PTR（ip6.arpa）
 dig @127.0.0.1 -p 5353 -x <成员虚拟 IPv6>
 
-# 想让传统程序直接按名字访问（不改全局 DNS）：
-# 方式 A：程序自己的 DNS 指向 127.0.0.1#5353（例如 curl --dns-servers 不支持端口，
-#         而 dig/nslookup/kdig/浏览器 DoH 自定等可以显式指定端口）；
-# 方式 B：把 VPN_DNS_LISTEN 设为 127.0.0.1:53（需本机权限）后，在 resolv.conf 里
-#         把该回环地址加为第一个 nameserver（或用系统网络面板单网卡指定），
-#         这是用户显式选择，app 不会替你改。
+# 启用系统级 DNS（默认 auto）后，系统的解析器也能直接解析：
+resolvectl query alice-laptop          # search domain 补全到 alice-laptop.aisle
+resolvectl query alice-laptop.aisle
+curl http://alice-laptop:8080/         # 走系统解析器
 ```
 
 ### 应答规则
@@ -89,12 +131,17 @@ TCP 用 2 字节大端长度前缀，单连接可串行发多条查询（10s 上
   `dns_bind_failed: <err>`（用户显式要求的能力，不静默降级）；`GET /status` 的
   `dns` 字段也会给 `status: "bind_failed"` 与 `error`。绑定失败后 app 按
   1s→2s→4s→封顶 10s 退避重试；端口释放后自动重绑，`/_/ready` 恢复 200。
+- 系统级 DNS（`VPN_SYSTEM_DNS`）：`auto`（默认）下注册失败/跳过**不影响** `/_/ready`，
+  但 `GET /status` 的 `system_dns` 字段会给出 `status`/`error`/`needs_admin`；
+  `required` 下注册失败则 `/_/ready` 返回 `503 system_dns_failed: <err>`。
 - 设备/隧道原因优先于 DNS 原因（先报更早阶段），避免掩盖真正卡住的环节。
 
 ### 可观测
 
 - `GET /status` 新增 `dns { enabled, status, listen, domain, records: [{name, fqdn,
-  ipv6, endpoint_id_hex}], error }`；`stats.dns` 给 `queries/udp_responses/tcp_responses/errors`。
+  ipv6, endpoint_id_hex}], error }`、`system_dns { status, backend?, link?, server?,
+  domain?, reason?, error?, needs_admin?, required? }`；`stats.dns` 给
+  `queries/udp_responses/tcp_responses/errors`。
 - 额外提供 `GET /dns/records` 直接返回记录数组。
 - 名字表由 supervisor 每次 `net_info` 后从 `peers[]` 重建，成员变更自动生效（无需重启）。
 
@@ -109,6 +156,7 @@ TCP 用 2 字节大端长度前缀，单连接可串行发多条查询（10s 上
 | `VPN_DNS_LISTEN` | `127.0.0.1:5353` | DNS 监听地址（`IP:PORT` 或纯端口，默认只绑回环） |
 | `VPN_DNS_DOMAIN` | `aisle` | 域后缀；显式设为空串时只答裸名 |
 | `VPN_DNS_MAX_UDP_BYTES` | `512` | UDP 应答尺寸上限（16..=4096）；压小可触发 TC=1 走 TCP 回退（测试用） |
+| `VPN_SYSTEM_DNS` | `auto` | 是否把 Magic DNS 按域注册到宿主解析器：`off` / `auto`（能注册就注册，失败不影响 ready）/ `required`（失败则 503） |
 | `VPN_ALLOWED_TCP_PORTS` / `VPN_ALLOWED_UDP_PORTS` | 未设置=不过滤 | 逗号分隔端口白名单；一旦设置（空串也算）即默认拒绝 |
 | `VPN_ALLOW_ICMPV6` | `true` | app 侧是否放行 ICMPv6（仅在启用 app 侧过滤时生效） |
 | `AISLE_EXTRA_BIND_PORTS` | — | 由 `aisled` 启动器解析进 Landlock `allow_tcp_bind_ports` |
@@ -122,9 +170,10 @@ TCP 用 2 字节大端长度前缀，单连接可串行发多条查询（10s 上
 - `GET /_/health`：永远 200（进程活着）。
 - `GET /_/ready`：200 仅当 TUN 设备已配置且隧道已建立且（启用 DNS 时已绑定）；
   否则 503，body 写明原因（`tun_mode_not_approved`、`tun_device_open_denied: <err>`、
-  `tun_device_not_ready`、`tunnel_not_ready: <detail>`、`dns_bind_failed: <err>`）。
+  `tun_device_not_ready`、`tunnel_not_ready: <detail>`、`dns_bind_failed: <err>`、
+  `system_dns_failed: <err>`）。
 - `GET /status`：JSON 统计（虚拟 IPv6、前缀、成员数、收发包/丢弃计数、TUN 状态、
-  是否添加了前缀路由、Magic DNS 状态与记录）。
+  是否添加了前缀路由、Magic DNS 状态与记录、系统级 DNS 状态）。
 - `GET /dns/records`：`[{name, fqdn, ipv6, endpoint_id_hex}]`。
 
 ## 权限

@@ -16,10 +16,14 @@ services:
       AISLE_SERVICE_NAME: "vpn"
       # Magic DNS（成员设备名 → 虚拟 IPv6）：默认开启，只监听回环。代码默认是 PRD 的
       # 5353，但很多宿主机 5353/udp 被 mDNS (Avahi) 占着，这里显式用 5354。
-      # 不接管系统 DNS；如需改监听端口或关闭，改/删下面两行。
       VPN_DNS_ENABLED: "true"
       VPN_DNS_LISTEN: "127.0.0.1:5354"
       VPN_DNS_DOMAIN: "aisle"
+      # 系统级 DNS（split DNS）：把 aisle 域注册到宿主 systemd-resolved，让系统直接
+      # 解析成员名；不接管默认路由。auto=尽力注册（失败只记状态）；required=失败则
+      # /_/ready 503；off=不碰系统 DNS。需宿主有 systemd-resolved 且 app 有权调用
+      # resolvectl（root / 带 CAP_NET_ADMIN / polkit 规则）。
+      VPN_SYSTEM_DNS: "auto"
       # 若要让 app 自行添加 `<prefix>::/64 dev aisle0` 并在退出时删除，取消注释；
       # 需 CAP_NET_ADMIN，且绝不修改默认路由。
       # VPN_ADD_PREFIX_ROUTE: "true"

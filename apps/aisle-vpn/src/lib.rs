@@ -6,3 +6,4 @@ pub mod dns;
 pub mod ipv6;
 pub mod policy;
 pub mod ready;
+pub mod system_dns;

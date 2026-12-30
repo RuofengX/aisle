@@ -1,6 +1,8 @@
 //! `/_/ready` 状态判定（设计稿 §5 的 fail-closed 要求）：未批准、无权限、无设备时
 //! 一律 503 并给出明确原因，绝不静默降级。
 
+use crate::system_dns::SystemDnsStatus;
+
 /// TUN 设备状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunStatus {
@@ -69,11 +71,14 @@ impl ReadyVerdict {
 /// - 尚未配置设备 → `tun_device_not_ready`；
 /// - 隧道未建立/被拒 → `tunnel_not_ready: <detail>`；
 /// - 启用 Magic DNS 但绑定失败 → `dns_bind_failed: <err>`（用户显式要求的能力）；
+/// - 显式要求系统级 DNS（`VPN_SYSTEM_DNS=required`）但注册失败 → `system_dns_failed: <err>`；
+///   `auto` 模式下注册失败/跳过不阻塞 ready（Magic DNS 仍可直接按地址查询）；
 /// - 设备就绪 + 隧道就绪（且 DNS 未启用或已就绪）→ 200。
 pub fn evaluate_ready(
     tunnel: Result<(), &str>,
     tun: &TunStatus,
     dns: &DnsStatus,
+    system_dns: &SystemDnsStatus,
 ) -> ReadyVerdict {
     match tun {
         TunStatus::NotApproved => {
@@ -93,6 +98,14 @@ pub fn evaluate_ready(
     }
     if let DnsStatus::BindFailed(err) = dns {
         return ReadyVerdict::not_ready(format!("dns_bind_failed: {err}"));
+    }
+    if let SystemDnsStatus::Failed {
+        message,
+        required: true,
+        ..
+    } = system_dns
+    {
+        return ReadyVerdict::not_ready(format!("system_dns_failed: {message}"));
     }
     match tun {
         TunStatus::Configured { device, .. } => {

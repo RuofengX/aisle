@@ -186,7 +186,12 @@ services:
   - 默认监听 `127.0.0.1:5353`（环境变量 `VPN_DNS_LISTEN` 可改；`VPN_DNS_ENABLED` 默认 true；`VPN_DNS_DOMAIN` 默认 `aisle`，空串表示只答裸名）。
   - `AAAA <name>` 与 `AAAA <name>.aisle` → 成员虚拟 IPv6（权威应答，TTL 30s）；`PTR <反向 ip6.arpa>` → `<name>.aisle.`；`A` → NOERROR/NODATA（不伪造 IPv4）；未知名 → `NXDOMAIN`；非 QUERY → `NOTIMP`；非 IN class → `REFUSED`；格式错误 → `FORMERR`。大小写与尾点不敏感。UDP 512 字节上限（EDNS 按其上限）超限置 TC=1；TCP 2 字节长度前缀、单连接多查询。
   - `/status` 增加 `dns { enabled, status, listen, domain, records }`；`GET /dns/records` 列出 `{name, fqdn, ipv6, endpoint_id_hex}`；`VPN_DNS_ENABLED=true` 且绑定失败时 `/_/ready` 返回 503 `dns_bind_failed`。
-- **严格非目标**：不接管系统 DNS——只绑配置的回环地址，**不改 `/etc/resolv.conf`、不递归、不转发、不碰 53 端口**（除非用户显式 `VPN_DNS_LISTEN=127.0.0.1:53`）。用户自行把查询指向该地址，例如 `dig @127.0.0.1 -p 5353 macbook.aisle AAAA`。
+- **系统级解析（split DNS，默认开启）**：Magic DNS 应答器本身不递归、不转发；但 app 会在 TUN 与应答器就绪后把**单一域**（`VPN_DNS_DOMAIN`，默认 `aisle`）注册到宿主解析器（`VPN_SYSTEM_DNS`：`auto` 默认尽力注册、失败不影响 ready；`required` 失败则 `/_/ready` 503 `system_dns_failed`；`off` 关闭），让系统直接解析成员设备名（`ping6 macbook.aisle`、`curl http://macbook:8080/`）。
+  - Linux 后端走 `systemd-resolved`：在 TUN 链路上设 `default-route no` → `domain <domain>` → `dns <loopback:port>`（split DNS，**绝不设置默认 DNS 路由**，其它域名仍走本机原有 DNS）；退出或 TUN 消失时 `resolvectl revert <link>` 恢复。
+  - 只在「宿主 `resolved` 的链路表里同名且同 ifindex 的链路」上下发（比对 `resolvectl status` 与 `ip -o link show <name>`），避免跨 netns 误改宿主另一个接口。
+  - 权限与失败处理：`org.freedesktop.resolve1` 的配置方法受 polkit `auth_admin_keep` 保护，无管理员授权的环境会返回交互认证/拒绝；app 把它归类为 `needs_admin` 并写入日志与 `/status` 的 `system_dns` 字段（`auto` 下不阻塞 ready，`required` 下 503）。授权方式与 TUN 同一层：root / 带 `CAP_NET_ADMIN` 的 systemd unit / polkit 规则 / sudoers 放行 `resolvectl`。
+  - **严格非目标**：不接管默认 DNS 路由（不把 `~.` 或 `default-route yes` 给自己）、不递归、不转发、不改 `/etc/resolv.conf`（而是用解析器自己的 per-link API）、不改系统的全局 search domain 到其它链路、不碰 53 端口（默认保持回环非特权端口，除非用户显式 `VPN_DNS_LISTEN=127.0.0.1:53`）。
+  - 其它平台后端（macOS `/etc/resolver/<domain>`、Windows NRPT）尚未实现：在那些平台上系统级注册记为 `skipped`/`failed`（`auto` 下不影响 ready），Magic DNS 仍可用 `dig @127.0.0.1 -p 5353 macbook.aisle AAAA`。
 
 ## 10 实施分解（建议按序，核心先行、app 并行）
 
@@ -205,7 +210,8 @@ services:
 5. **权限与吊销**：无 `net:l3` 令牌打开 `Tunnel` 返回 `PermissionDenied`；本机未批准 `net:l3` 时实例令牌不含该 right，续签仍不授予、批准后 `RenewToken` 才含；吊销后既有隧道流被关闭、包不再路由。
 6. **发布与跨节点**：`aisle app publish -f apps/aisle-vpn/compose.yaml` 在 3 节点各自 Ready；`aisle app down aisle-vpn` 三节点停止且 TUN 设备/路由清理干净；升级坏版本时旧版本继续转发。
 7. **非成员**：无有效成员令牌的节点连接 `aisle/net/1` 被 `EndpointHooks` 拒绝；伪造的 `aisle/net/1` 帧被拒绝。
-8. **Magic DNS**：成员设备名经规范化/去重后 `dig @127.0.0.1 -p 5353 <name>.aisle AAAA` 返回该成员虚拟 IPv6；裸名与带域后缀、大小写与尾点等价；`A` 返回 NOERROR/NODATA；未知名 `NXDOMAIN`；重名按 endpoint hex 字典序确定性分配 `-2`；反向 `ip6.arpa` PTR 可查；UDP 与 TCP 均可用；不修改系统 DNS 配置。
+8. **Magic DNS**：成员设备名经规范化/去重后 `dig @127.0.0.1 -p 5353 <name>.aisle AAAA` 返回该成员虚拟 IPv6；裸名与带域后缀、大小写与尾点等价；`A` 返回 NOERROR/NODATA；未知名 `NXDOMAIN`；重名按 endpoint hex 字典序确定性分配 `-2`；反向 `ip6.arpa` PTR 可查；UDP 与 TCP 均可用。
+9. **系统级 DNS（split DNS）**：`VPN_SYSTEM_DNS=auto`（或 `required`）且宿主有 `systemd-resolved` 时，TUN 链路注册后 `resolvectl query <name>` 与 `getent hosts <name>` 解析到成员虚拟 IPv6；其它域名仍走原 DNS（默认路由未被接管）；退出后 `resolvectl revert` 清理干净，无残留 DNS 配置；无 polkit 授权时状态为 `failed` + `needs_admin`（`required` 下 `/_/ready` 503 `system_dns_failed`）；在非宿主 netns（`unshare -Urn`）里不误改宿主解析器。
 
 ## 12 关联决策
 
